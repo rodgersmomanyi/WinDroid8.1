@@ -1,7 +1,7 @@
 <resources>
     <string name="app_name" translatable="false">WinDroid8.1</string>
     <string name="ask_install">Install Windows</string>
-    <string name="ask_install_text">Download the system image %1$s, or import a windows.w10p file that you have already.</string>
+    <string name="ask_install_text">Download Windows 10 Mobile %1$s, or import a Lumia Windows Phone 8.1 .ffu / windows.w10p file.</string>
     <string name="ask_repair">Windows has to be repaired</string>
     <string name="ask_repair_text">It was cut off during its first start or an update and cannot go on from there. Download the system image %1$s again or import a local file; Windows starts as soon as it is repaired.</string>
     <string name="ask_update">A new system image is there</string>
@@ -159,7 +159,7 @@
     <string name="image_section_update">Update</string>
     <string name="image_section_file">Local file</string>
     <string name="image_section_about">About this image</string>
-    <string name="image_file_about">Install an image that you have as a file already (windows.w10p). Your files and settings stay.</string>
+    <string name="image_file_about">Import a Lumia Windows Phone 8.1 .ffu image or a windows.w10p pack. Your files and settings stay.</string>
     <string name="image_hint_packed">A newer version of the app brings a newer image.</string>
     <string name="image_hint_none">%1$s can be downloaded.</string>
     <string name="image_hint_update">%1$s is there. Your files and settings stay when you update.</string>

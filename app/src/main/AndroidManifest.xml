@@ -34,9 +34,9 @@
         android:networkSecurityConfig="@xml/network_security"
         android:theme="@style/App">
 
-        <!-- WinDroid8.1 Classic WP8.1 Metro Start Screen (Primary Launcher) -->
+        <!-- WinDroid8.1 Native Windows OS Boot / Framebuffer Activity (Primary Launcher) -->
         <activity
-            android:name="tech.rtmhd.windroid81.metro.MetroHomeActivity"
+            android:name=".MainActivity"
             android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|touchscreen|uiMode|smallestScreenSize|density"
             android:exported="true"
             android:launchMode="singleTask"
@@ -49,6 +49,15 @@
                 android:name="android.app.shortcuts"
                 android:resource="@xml/shortcuts" />
         </activity>
+
+        <!-- WinDroid8.1 Classic WP8.1 Metro Start Screen & Toolbox -->
+        <activity
+            android:name="tech.rtmhd.windroid81.metro.MetroHomeActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|touchscreen|uiMode|smallestScreenSize|density"
+            android:exported="true"
+            android:label="WinDroid8.1 Toolbox"
+            android:launchMode="singleTask"
+            android:screenOrientation="portrait" />
 
         <!-- WP8.1 ARM32 NT 6.3 Kernel Bring-Up Console & FFU Unpacker -->
         <activity
@@ -171,13 +180,7 @@
             android:screenOrientation="portrait"
             android:theme="@style/App" />
 
-        <!-- Upstream WinDroid Live Windows Framebuffer Activity -->
-        <activity
-            android:name=".MainActivity"
-            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|touchscreen|uiMode|smallestScreenSize|density"
-            android:exported="false"
-            android:launchMode="singleTask"
-            android:screenOrientation="portrait" />
+        <!-- Upstream WinDroid Live Windows Framebuffer Activity (declared above as primary launcher) -->
 
         <!-- Settings in its own task so opening from the launcher shortcut leaves Windows' task untouched. -->
         <activity

@@ -45,6 +45,7 @@ class MainActivity : Activity() {
     private lateinit var guide: Guide
     private lateinit var menu: ImageView
     private lateinit var browserQuickBtn: TextView
+    private lateinit var toolboxQuickBtn: TextView
     private lateinit var fpsBadge: TextView
     private lateinit var look: Look
     @Volatile private var hudFrames = 0
@@ -148,8 +149,20 @@ class MainActivity : Activity() {
             )
             root.addView(trackpad, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         }
+        toolboxQuickBtn = TextView(this).apply {
+            text = "⊞"
+            contentDescription = "WinDroid8.1 Toolbox & Live Store"
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            textSize = 18f
+            setBackgroundColor(0x66000000)
+            setOnClickListener {
+                startActivity(Intent(this@MainActivity, tech.rtmhd.windroid81.metro.MetroHomeActivity::class.java))
+            }
+        }
         browserQuickBtn = TextView(this).apply {
             text = "🌐"
+            contentDescription = "Chromium Mobile Browser"
             gravity = Gravity.CENTER
             textSize = 18f
             setBackgroundColor(0x66000000)
@@ -158,6 +171,9 @@ class MainActivity : Activity() {
             }
         }
         root.addView(fpsBadge, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START))
+        root.addView(toolboxQuickBtn, FrameLayout.LayoutParams(look.epx(44), look.epx(44), Gravity.TOP or Gravity.END).apply {
+            rightMargin = look.epx(98)
+        })
         root.addView(browserQuickBtn, FrameLayout.LayoutParams(look.epx(44), look.epx(44), Gravity.TOP or Gravity.END).apply {
             rightMargin = look.epx(50)
         })
@@ -183,6 +199,7 @@ class MainActivity : Activity() {
         val menuY = (if (!windows) bars else if (beside) maxOf((free - look.epx(48)) / 2, minOf(bars, free - look.epx(48))) else 0).toFloat()
         menu.translationY = menuY
         browserQuickBtn.translationY = menuY
+        toolboxQuickBtn.translationY = menuY
         fpsBadge.translationY = menuY
         // It is white on black there, whatever Windows' colours are: what is beside Windows' screen is black.
         menu.imageTintList = ColorStateList.valueOf(if (!windows) on.fore else if (beside) 0xBFFFFFFF.toInt() else Color.WHITE)

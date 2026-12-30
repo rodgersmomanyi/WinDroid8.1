@@ -109,7 +109,7 @@ class MetroHomeActivity : Activity() {
     private fun appEntries(): List<AppEntry> {
         val accent = Wp81Theme.accentColor(this)
         return listOf(
-            AppEntry("App & XAP Hub", "⊞", accent) { startActivity(Intent(this, AppHubActivity::class.java)) },
+            AppEntry("Live Store & Hub", "⊞", accent) { startActivity(Intent(this, AppHubActivity::class.java)) },
             AppEntry("Chromium Mobile", "🌐", 0xFF1BA1E2.toInt()) { startActivity(Intent(this, MetroBrowserActivity::class.java)) },
             AppEntry("Calculator+", "±", 0xFF647687.toInt()) { startActivity(Intent(this, CalculatorActivity::class.java)) },
             AppEntry("Clipboard Sync", "⎘", 0xFF00ABA9.toInt()) { startActivity(Intent(this, ClipboardActivity::class.java)) },

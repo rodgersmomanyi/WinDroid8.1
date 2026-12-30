@@ -116,6 +116,11 @@ class Wp81SettingsActivity : Activity() {
         row("github & wut hub", "Browse repos, READMEs & download releases") {
             startActivity(Intent(this, GitHubBrowserActivity::class.java))
         }
+        row("preinstall Live Store on first boot", if (tech.rtmhd.windroid81.store.LiveStoreHelper.isAutoPreinstallEnabled(this)) "On · auto-queues store.live.net.co" else "Off · install manually in Live Store Hub") {
+            val next = !tech.rtmhd.windroid81.store.LiveStoreHelper.isAutoPreinstallEnabled(this)
+            tech.rtmhd.windroid81.store.LiveStoreHelper.setAutoPreinstallEnabled(this, next)
+            render()
+        }
         row("wp8.1 kernel bring-up console", "Run self-test, import .ffu, boot NT 6.3") {
             startActivity(Intent(this, KernelConsoleActivity::class.java))
         }

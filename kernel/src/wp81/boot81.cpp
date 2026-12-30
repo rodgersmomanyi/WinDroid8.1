@@ -1,13 +1,32 @@
 // WP8.1 ARM32 NT 6.3 entry points: --wp81-selftest, --wp81-probe, and --wp81-boot.
 #include "wp81.hpp"
 
+#include <linux/memfd.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/syscall.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <atomic>
+#include <cctype>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "../fs.hpp"
 #include "../log.hpp"
+#include "../nt/power.hpp"
+#include "../object.hpp"
+#include "../registry.hpp"
+#include "../syscall.hpp"
+#include "../thread.hpp"
+#include "../timezone.hpp"
 #include "../vm.hpp"
 
 namespace pn::wp81 {
@@ -56,6 +75,255 @@ struct Thumb2Emitter {
         return out;
     }
 };
+
+// ---- Minimal 5x7 uppercase/ASCII bitmap font for live WP8.1 boot diagnostics ----
+
+const u8* glyph5x7(char c) {
+    static const u8 kSpace[7] = {0, 0, 0, 0, 0, 0, 0};
+    struct Entry { char ch; u8 rows[7]; };
+    static const Entry kFont[] = {
+        {'A', {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}}, {'B', {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}},
+        {'C', {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}}, {'D', {0x1C,0x12,0x11,0x11,0x11,0x12,0x1C}},
+        {'E', {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}}, {'F', {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}},
+        {'G', {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}}, {'H', {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}},
+        {'I', {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}}, {'J', {0x07,0x02,0x02,0x02,0x12,0x12,0x0C}},
+        {'K', {0x11,0x12,0x14,0x18,0x14,0x12,0x11}}, {'L', {0x10,0x10,0x10,0x10,0x10,0x10,0x1F}},
+        {'M', {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}}, {'N', {0x11,0x19,0x15,0x13,0x11,0x11,0x11}},
+        {'O', {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}}, {'P', {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}},
+        {'Q', {0x0E,0x11,0x11,0x11,0x15,0x12,0x0D}}, {'R', {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}},
+        {'S', {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}}, {'T', {0x1F,0x04,0x04,0x04,0x04,0x04,0x04}},
+        {'U', {0x11,0x11,0x11,0x11,0x11,0x11,0x0E}}, {'V', {0x11,0x11,0x11,0x11,0x11,0x0A,0x04}},
+        {'W', {0x11,0x11,0x11,0x15,0x15,0x1B,0x11}}, {'X', {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}},
+        {'Y', {0x11,0x11,0x0A,0x04,0x04,0x04,0x04}}, {'Z', {0x1F,0x01,0x02,0x04,0x08,0x10,0x1F}},
+        {'0', {0x0E,0x11,0x13,0x15,0x19,0x11,0x0E}}, {'1', {0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}},
+        {'2', {0x0E,0x11,0x01,0x02,0x04,0x08,0x1F}}, {'3', {0x1F,0x02,0x04,0x02,0x01,0x11,0x0E}},
+        {'4', {0x02,0x06,0x0A,0x12,0x1F,0x02,0x02}}, {'5', {0x1F,0x10,0x1E,0x01,0x01,0x11,0x0E}},
+        {'6', {0x06,0x08,0x10,0x1E,0x11,0x11,0x0E}}, {'7', {0x1F,0x01,0x02,0x04,0x08,0x08,0x08}},
+        {'8', {0x0E,0x11,0x11,0x0E,0x11,0x11,0x0E}}, {'9', {0x0E,0x11,0x11,0x0F,0x01,0x02,0x0C}},
+        {'.', {0x00,0x00,0x00,0x00,0x00,0x0C,0x0C}}, {',', {0x00,0x00,0x00,0x00,0x04,0x04,0x08}},
+        {':', {0x00,0x0C,0x0C,0x00,0x0C,0x0C,0x00}}, {';', {0x00,0x0C,0x0C,0x00,0x0C,0x04,0x08}},
+        {'-', {0x00,0x00,0x00,0x1F,0x00,0x00,0x00}}, {'_', {0x00,0x00,0x00,0x00,0x00,0x00,0x1F}},
+        {'=', {0x00,0x00,0x1F,0x00,0x1F,0x00,0x00}}, {'+', {0x00,0x04,0x04,0x1F,0x04,0x04,0x00}},
+        {'/', {0x01,0x02,0x02,0x04,0x08,0x08,0x10}}, {'\\',{0x10,0x08,0x08,0x04,0x02,0x02,0x01}},
+        {'(', {0x02,0x04,0x08,0x08,0x08,0x04,0x02}}, {')', {0x08,0x04,0x02,0x02,0x02,0x04,0x08}},
+        {'[', {0x0E,0x08,0x08,0x08,0x08,0x08,0x0E}}, {']', {0x0E,0x02,0x02,0x02,0x02,0x02,0x0E}},
+        {'!', {0x04,0x04,0x04,0x04,0x04,0x00,0x04}}, {'?', {0x0E,0x11,0x01,0x02,0x04,0x00,0x04}},
+        {'#', {0x0A,0x0A,0x1F,0x0A,0x1F,0x0A,0x0A}}, {'%', {0x18,0x19,0x02,0x04,0x08,0x13,0x03}},
+    };
+    const char u = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+    for (const auto& e : kFont) {
+        if (e.ch == u) return e.rows;
+    }
+    return kSpace;
+}
+
+// Lightweight live WP8.1 Native Boot Framebuffer Server speaking Link.kt's exact protocol.
+class BootDisplay {
+public:
+    bool start(const std::string& socket_name, i32 w, i32 h) {
+        if (socket_name.empty()) return false;
+        w_ = w;
+        h_ = h;
+        stride_ = w * 4;
+        const size_t total = static_cast<size_t>(stride_) * static_cast<size_t>(h_);
+        memfd_ = static_cast<int>(::syscall(SYS_memfd_create, "wp81fb", MFD_CLOEXEC));
+        if (memfd_ < 0 || ::ftruncate(memfd_, static_cast<off_t>(total)) != 0) return false;
+        void* p = ::mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, memfd_, 0);
+        if (p == MAP_FAILED) return false;
+        pixels_ = static_cast<u32*>(p);
+
+        listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (listen_fd_ < 0) return false;
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        const size_t max_name = sizeof(addr.sun_path) - 2;
+        const size_t n = std::min(socket_name.size(), max_name);
+        addr.sun_path[0] = '\0';
+        std::memcpy(addr.sun_path + 1, socket_name.data(), n);
+        const socklen_t len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + 1 + n);
+        if (::bind(listen_fd_, reinterpret_cast<sockaddr*>(&addr), len) != 0 || ::listen(listen_fd_, 2) != 0) {
+            ::close(listen_fd_);
+            listen_fd_ = -1;
+            return false;
+        }
+
+        active_.store(true);
+        render();
+        thread_ = std::thread([this] { serve(); });
+        return true;
+    }
+
+    void set_status(const std::string& headline, const std::vector<std::string>& lines) {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            headline_ = headline;
+            lines_ = lines;
+        }
+        render();
+        notify_dirty();
+    }
+
+    bool shutdown_requested() const { return shutdown_.load(); }
+
+    void wait_until_shutdown() {
+        while (!shutdown_.load()) ::usleep(100'000);
+        send_line("x 0\n");
+        active_.store(false);
+        if (listen_fd_ >= 0) ::shutdown(listen_fd_, SHUT_RDWR);
+        if (thread_.joinable()) thread_.join();
+    }
+
+private:
+    void fill_rect(i32 x, i32 y, i32 rw, i32 rh, u32 bgra) {
+        const i32 x0 = std::max<i32>(0, x), y0 = std::max<i32>(0, y);
+        const i32 x1 = std::min<i32>(w_, x + rw), y1 = std::min<i32>(h_, y + rh);
+        for (i32 py = y0; py < y1; ++py) {
+            u32* row = pixels_ + static_cast<size_t>(py) * static_cast<size_t>(w_);
+            for (i32 px = x0; px < x1; ++px) row[px] = bgra;
+        }
+    }
+
+    void draw_text(i32 x, i32 y, const std::string& text, i32 scale, u32 bgra) {
+        i32 cx = x;
+        for (char c : text) {
+            const u8* g = glyph5x7(c);
+            for (i32 r = 0; r < 7; ++r) {
+                for (i32 col = 0; col < 5; ++col) {
+                    if (g[r] & (1u << (4 - col))) {
+                        fill_rect(cx + col * scale, y + r * scale, scale, scale, bgra);
+                    }
+                }
+            }
+            cx += 6 * scale;
+            if (cx + 6 * scale > w_ - 40) break;
+        }
+    }
+
+    void render() {
+        if (!pixels_) return;
+        std::lock_guard<std::mutex> lk(mu_);
+        // Classic Windows Phone 8.1 deep black boot background
+        fill_rect(0, 0, w_, h_, 0xFF000000u);
+        // Classic cyan WP8.1 4-pane logo centered in the upper third
+        const i32 tile = 110;
+        const i32 gap = 14;
+        const i32 lx = (w_ - (tile * 2 + gap)) / 2;
+        const i32 ly = h_ / 4 - tile;
+        const u32 wp_blue = 0xFFE2A11Bu;  // BGRA for #1BA1E2
+        fill_rect(lx, ly, tile, tile, wp_blue);
+        fill_rect(lx + tile + gap, ly, tile, tile, wp_blue);
+        fill_rect(lx, ly + tile + gap, tile, tile, wp_blue);
+        fill_rect(lx + tile + gap, ly + tile + gap, tile, tile, wp_blue);
+
+        // Header
+        draw_text(90, ly + tile * 2 + gap + 90, "WINDOWS PHONE 8.1", 6, 0xFFFFFFFFu);
+        draw_text(90, ly + tile * 2 + gap + 160, headline_, 4, wp_blue);
+
+        // Diagnostic console box
+        const i32 box_y = ly + tile * 2 + gap + 260;
+        fill_rect(64, box_y, w_ - 128, 1200, 0xFF14100Bu);
+        fill_rect(64, box_y, w_ - 128, 6, wp_blue);
+        i32 ty = box_y + 44;
+        for (const auto& line : lines_) {
+            draw_text(96, ty, line, 4, 0xFFE8E2D8u);
+            ty += 52;
+            if (ty > box_y + 1140) break;
+        }
+    }
+
+    void send_frame_fd(int fd) {
+        char msg_buf[128];
+        const int n = std::snprintf(msg_buf, sizeof(msg_buf), "f %d %d %d 0\n", w_, h_, stride_);
+        iovec iov{};
+        iov.iov_base = msg_buf;
+        iov.iov_len = static_cast<size_t>(n);
+        alignas(cmsghdr) char cbuf[CMSG_SPACE(sizeof(int))]{};
+        msghdr mh{};
+        mh.msg_iov = &iov;
+        mh.msg_iovlen = 1;
+        mh.msg_control = cbuf;
+        mh.msg_controllen = sizeof(cbuf);
+        cmsghdr* cm = CMSG_FIRSTHDR(&mh);
+        cm->cmsg_level = SOL_SOCKET;
+        cm->cmsg_type = SCM_RIGHTS;
+        cm->cmsg_len = CMSG_LEN(sizeof(int));
+        std::memcpy(CMSG_DATA(cm), &memfd_, sizeof(int));
+        ::sendmsg(fd, &mh, MSG_NOSIGNAL);
+    }
+
+    void send_line(const char* s) {
+        std::lock_guard<std::mutex> lk(fd_mu_);
+        if (client_fd_ >= 0) {
+            ::send(client_fd_, s, std::strlen(s), MSG_NOSIGNAL);
+        }
+    }
+
+    void notify_dirty() {
+        char buf[64];
+        std::snprintf(buf, sizeof(buf), "d 0 0 %d %d\n", w_, h_);
+        send_line(buf);
+    }
+
+    void serve() {
+        while (active_.load()) {
+            int cfd = ::accept4(listen_fd_, nullptr, nullptr, SOCK_CLOEXEC);
+            if (cfd < 0) break;
+            {
+                std::lock_guard<std::mutex> lk(fd_mu_);
+                client_fd_ = cfd;
+            }
+            send_frame_fd(cfd);
+            notify_dirty();
+            char rbuf[1024];
+            while (active_.load()) {
+                const ssize_t n = ::recv(cfd, rbuf, sizeof(rbuf), 0);
+                if (n <= 0) break;
+                for (ssize_t i = 0; i < n; ++i) {
+                    if (rbuf[i] == 'X') {
+                        shutdown_.store(true);
+                        break;
+                    }
+                }
+            }
+            {
+                std::lock_guard<std::mutex> lk(fd_mu_);
+                if (client_fd_ == cfd) client_fd_ = -1;
+            }
+            ::close(cfd);
+        }
+    }
+
+    i32 w_ = 1440, h_ = 2560, stride_ = 1440 * 4;
+    int memfd_ = -1;
+    int listen_fd_ = -1;
+    int client_fd_ = -1;
+    u32* pixels_ = nullptr;
+    std::atomic<bool> active_{false};
+    std::atomic<bool> shutdown_{false};
+    std::mutex mu_;
+    std::mutex fd_mu_;
+    std::string headline_ = "NT 6.3 ARM32 NATIVE BRING-UP";
+    std::vector<std::string> lines_;
+    std::thread thread_;
+};
+
+void init_pocketnt_for_wp81(const std::string& root_dir) {
+    fs_init(root_dir, false);
+    registry_init(root_dir);
+    ensure_namespace();
+    wnf_init();
+    power_init();
+    timezone_init();
+    auto& proc = process();
+    proc.pid = static_cast<u64>(getpid()) * 8;
+    if (!t_self) {
+        auto th = std::make_shared<Thread>();
+        th->tid = static_cast<u64>(gettid()) * 8 + 4;
+        t_self = th.get();
+        handles().insert(th, 0x1FFFFFu);
+        register_thread(th);
+    }
+}
 
 }  // namespace
 
@@ -107,12 +375,6 @@ int run_selftest() {
     *reinterpret_cast<u32*>(static_cast<uintptr_t>(alloc_size_ptr)) = 0x4000;
     *reinterpret_cast<u32*>(static_cast<uintptr_t>(zero_ptr)) = 0;
 
-    // Emit Thumb-2 self-test program:
-    //   1. MRC TPIDRURW -> r4 (verifies TEB32 coprocessor register)
-    //   2. LDR r5 = KUSD.NtMajorVersion (6), LDR r6 = KUSD.NtMinorVersion (3)
-    //   3. NtQueryPerformanceCounter(&qpc_out, &qpc_freq) -> r7 = status
-    //   4. NtAllocateVirtualMemory(-1, &alloc_base, 0, &alloc_size, MEM_RESERVE|MEM_COMMIT, PAGE_READWRITE) -> r8 = status
-    //   5. NtTerminateProcess(-1, 0)
     Thumb2Emitter em;
     em.mrc_tpidrurw_r4();
     em.ldr_literal(0, kKusdAddress + 0x26C);
@@ -122,21 +384,17 @@ int run_selftest() {
     em.ldr_literal(1, qpc_freq);
     em.mov_r12_imm(kSsnQpc);
     em.svc1();
-    // Save QPC status in r7: MOV r7, r0 (0x4607)
-    em.h16(0x4607u);
-    // Prepare stack args for NtAllocateVirtualMemory: [sp+0]=0x3000 (MEM_RESERVE|MEM_COMMIT), [sp+4]=0x04 (PAGE_READWRITE)
+    em.h16(0x4607u);  // MOV r7, r0
     em.ldr_literal(0, 0x3000u);
     em.movs_imm(1, 0x04);
-    em.h16(0xB403u);  // PUSH {r0, r1} -> [sp]=r0=0x3000, [sp+4]=r1=0x04
+    em.h16(0xB403u);  // PUSH {r0, r1}
     em.ldr_literal(0, 0xFFFFFFFFu);
     em.ldr_literal(1, alloc_base_ptr);
     em.movs_imm(2, 0);
     em.ldr_literal(3, alloc_size_ptr);
     em.mov_r12_imm(kSsnAlloc);
     em.svc1();
-    // Save alloc status in r8: MOV r8, r0 (0x4680)
-    em.h16(0x4680u);
-    // NtTerminateProcess(-1, 0)
+    em.h16(0x4680u);  // MOV r8, r0
     em.ldr_literal(0, 0xFFFFFFFFu);
     em.movs_imm(1, 0);
     em.mov_r12_imm(kSsnTerm);
@@ -185,6 +443,7 @@ int run_selftest() {
 int probe_pe(const std::string& root_dir, const std::string& pe_path, const std::vector<std::string>& args) {
     set_active(true);
     AddressSpace::get().init();
+    init_pocketnt_for_wp81(root_dir);
     RootInfo info = detect_root(root_dir);
     const u32 build = info.build ? info.build : kDefaultBuild;
     setup_wp81_kusd(build);
@@ -213,7 +472,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
     }
 
     u32 peb32 = 0, teb32 = 0, stack_top = 0;
-    s = setup_peb_teb_32(exe_base, exe_img, build, img_w, cmd_w, peb32, teb32, stack_top);
+    s = setup_peb_teb_32(exe_base, exe_img, build, img_w, cmd_w, peb32, teb32, stack_top, root_dir);
     if (!nt_success(s)) {
         PN_INFO("[wp81] failed to initialize PEB32/TEB32: 0x%08x", s);
         return 1;
@@ -233,16 +492,49 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
     return rc;
 }
 
-[[noreturn]] void boot_wp81(const std::string& root_dir, const BootSpec& /*spec*/) {
+[[noreturn]] void boot_wp81(const std::string& root_dir, const BootSpec& /*spec*/, const std::string& session_socket) {
     set_active(true);
     AddressSpace::get().init();
+
+    BootDisplay fb;
+    const bool has_fb = fb.start(session_socket, 1440, 2560);
+    std::vector<std::string> log_lines;
+    auto push_line = [&](const std::string& headline, const std::string& line) {
+        PN_INFO("[wp81] %s", line.c_str());
+        log_lines.push_back(line);
+        if (log_lines.size() > 20) log_lines.erase(log_lines.begin());
+        if (has_fb) fb.set_status(headline, log_lines);
+    };
+
     RootInfo info = detect_root(root_dir);
-    PN_INFO("[wp81] Windows Phone 8.1 ARM32 NT 6.3 boot: root=%s machine=0x%04x os=%u.%u build=%u",
-            root_dir.c_str(), info.machine, info.os_major, info.os_minor, info.build);
+    push_line("NT 6.3 ARM32 NATIVE BOOT", "ROOT: " + root_dir);
+    char hdr[96];
+    std::snprintf(hdr, sizeof(hdr), "MACHINE: 0x%04X  OS: %u.%u.%u", info.machine, info.os_major, info.os_minor, info.build);
+    push_line("NT 6.3 ARM32 NATIVE BOOT", hdr);
+
     if (!info.is_wp81) {
-        PN_INFO("[wp81] ERROR: root does not contain a WP8.1 ARM32 (NT 6.3, 0x01C4) ntdll.dll.");
-        PN_INFO("[wp81] Import a Lumia WP8.1 .ffu via WinDroid8.1 Kernel Console -> Extract MainOS.");
+        push_line("NO WP8.1 MAINOS DETECTED", "EXPECTED ARMNT 0x01C4 NT 6.3");
+        push_line("NO WP8.1 MAINOS DETECTED", "IMPORT A LUMIA .FFU IMAGE");
+        if (has_fb) fb.wait_until_shutdown();
         _exit(10);
+    }
+
+    push_line("INIT POCKETNT SUBSYSTEMS", "MOUNTING FS, REGISTRY, WNF, POWER");
+    init_pocketnt_for_wp81(root_dir);
+
+    const u32 build = info.build ? info.build : kDefaultBuild;
+    setup_wp81_kusd(build);
+
+    int stubs = 0;
+    u32 ntdll_base = 0;
+    if (!info.ntdll_path.empty()) {
+        ImageInfo ntdll_img{};
+        if (nt_success(map_pe32_armnt(info.ntdll_path, ntdll_base, ntdll_img))) {
+            stubs = bind_syscalls_arm32(ntdll_base, "ntdll.dll");
+            char buf[96];
+            std::snprintf(buf, sizeof(buf), "NTDLL BASE: 0x%08X STUBS: %d", ntdll_base, stubs);
+            push_line("NTDLL LOADED", buf);
+        }
     }
 
     const std::string smss_candidates[] = {
@@ -257,11 +549,62 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
         }
     }
     if (smss_path.empty()) {
-        PN_INFO("[wp81] ERROR: smss.exe not found under %s/Windows/System32/", root_dir.c_str());
+        push_line("SMSS.EXE MISSING", "CHECK MAINOS WINDOWS/SYSTEM32");
+        if (has_fb) fb.wait_until_shutdown();
         _exit(11);
     }
 
-    const int rc = probe_pe(root_dir, smss_path, {});
+    u32 smss_base = 0;
+    ImageInfo smss_img{};
+    NTSTATUS s = map_pe32_armnt(smss_path, smss_base, smss_img);
+    if (!nt_success(s)) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "SMSS MAP FAILED: 0x%08X", s);
+        push_line("BOOT FAILED", buf);
+        if (has_fb) fb.wait_until_shutdown();
+        _exit(12);
+    }
+
+    u32 peb32 = 0, teb32 = 0, stack_top = 0;
+    s = setup_peb_teb_32(smss_base, smss_img, build,
+                         u"\\SystemRoot\\System32\\smss.exe",
+                         u"smss.exe",
+                         peb32, teb32, stack_top, root_dir);
+    if (!nt_success(s)) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "PEB32/TEB32 FAILED: 0x%08X", s);
+        push_line("BOOT FAILED", buf);
+        if (has_fb) fb.wait_until_shutdown();
+        _exit(13);
+    }
+
+    char start_buf[96];
+    std::snprintf(start_buf, sizeof(start_buf), "SMSS: 0x%08X PEB32: 0x%08X", smss_base, peb32);
+    push_line("RUNNING SMSS.EXE (ARM32)", start_buf);
+
+    Arm32State st{};
+    st.r[0] = peb32;
+    st.r[13] = stack_top;
+    st.r[15] = (smss_base + smss_img.entry_rva) | 1u;
+    st.tpidrurw = teb32;
+    st.peb32 = peb32;
+    st.teb32 = teb32;
+
+    const int rc = run_arm32_loop(st, 50000);
+    dump_syscall32_summary();
+
+    char res_buf[96];
+    std::snprintf(res_buf, sizeof(res_buf), "RC=%d SYSCALLS=%llu MISSING=%u",
+                  rc, static_cast<unsigned long long>(st.syscalls), missing_syscall32_count());
+    push_line(rc == 0 ? "SMSS EXITED" : "BRING-UP PAUSED", res_buf);
+    if (!st.fault_reason.empty()) {
+        char fbuf[96];
+        std::snprintf(fbuf, sizeof(fbuf), "FAULT: %s AT 0x%08X", st.fault_reason.c_str(), st.fault_addr);
+        push_line("BRING-UP PAUSED", fbuf);
+    }
+    push_line(rc == 0 ? "SMSS EXITED" : "BRING-UP PAUSED", "OPEN SETTINGS FOR KERNEL LOG");
+
+    if (has_fb) fb.wait_until_shutdown();
     _exit(rc);
 }
 

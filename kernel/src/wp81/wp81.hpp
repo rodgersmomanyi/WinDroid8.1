@@ -228,12 +228,13 @@ NTSTATUS map_pe32_armnt(const std::string& host_path, u32& base_out, ImageInfo& 
 NTSTATUS alloc_guest32(u32& base, u32 size, u32 prot);
 NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
                           const std::u16string& image_path, const std::u16string& cmdline,
-                          u32& peb_out, u32& teb_out, u32& stack_top_out);
+                          u32& peb_out, u32& teb_out, u32& stack_top_out,
+                          const std::string& root_dir = {});
 
 // ---- Entry points (boot81.cpp) ----------------------------------------------------------------
 
 int run_selftest();
 int probe_pe(const std::string& root_dir, const std::string& pe_path, const std::vector<std::string>& args);
-[[noreturn]] void boot_wp81(const std::string& root_dir, const BootSpec& spec);
+[[noreturn]] void boot_wp81(const std::string& root_dir, const BootSpec& spec, const std::string& session_socket = {});
 
 }  // namespace pn::wp81

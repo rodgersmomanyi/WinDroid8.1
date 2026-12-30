@@ -157,11 +157,11 @@ int main(int argc, char** argv) {
         return wp81::probe_pe(root, wp81_probe, probe_args);
     }
     if (wp81_boot) {
-        wp81::boot_wp81(root, spec);
+        wp81::boot_wp81(root, spec, session_socket);
     }
     if (wp81_mode || wp81::detect_root(root).is_wp81) {
         PN_INFO("[wp81] detected WP8.1 ARM32 root at %s; entering NT 6.3 bring-up mode", root.c_str());
-        wp81::boot_wp81(root, spec);
+        wp81::boot_wp81(root, spec, session_socket);
     }
     if (!aot_target.empty()) {
         return wow::aot_precompile_cli(root, aot_target);

@@ -172,7 +172,7 @@ class KernelConsoleActivity : Activity() {
         }
     }
 
-    private fun driveDir(): File = File(filesDir, "windows").apply { mkdirs() }
+    private fun driveDir(): File = File(filesDir, "windows/c").apply { mkdirs() }
     private fun binPath(name: String): String = File(applicationInfo.nativeLibraryDir, name).absolutePath
 
     private fun detectDriveSummary(): String {
@@ -295,9 +295,17 @@ class KernelConsoleActivity : Activity() {
             appendLog("==> Inspecting FFU: $tool inspect ${ffuFile.name} --json")
             runBinary(listOf(tool, "inspect", ffuFile.absolutePath, "--json")) { code, _ ->
                 if (code == 0) {
-                    val outDir = File(filesDir, "windows_wp81").apply { mkdirs() }
+                    val windowsDir = File(filesDir, "windows").apply { mkdirs() }
+                    val outDir = driveDir()
                     appendLog("==> Extracting MainOS -> ${outDir.absolutePath}")
-                    runBinary(listOf(tool, "extract", ffuFile.absolutePath, outDir.absolutePath, "--partition", "MainOS"))
+                    runBinary(listOf(tool, "extract", ffuFile.absolutePath, outDir.absolutePath, "--partition", "MainOS")) { extCode, _ ->
+                        if (extCode == 0) {
+                            runCatching { File(windowsDir, ".wp81-ffu").writeText("wp81-ffu\n") }
+                            runCatching { File(windowsDir, ".w10m-image").writeText("wp81-ffu\n") }
+                            runCatching { File(windowsDir, ".w10m-tag").writeText("wp81-ffu") }
+                            appendLog("==> MainOS extracted! Return to main screen or tap Boot WP8.1.")
+                        }
+                    }
                 }
             }
         }
@@ -307,7 +315,7 @@ class KernelConsoleActivity : Activity() {
         pool.execute {
             val exe = copyUriToCache(uri, "probe.exe") ?: return@execute
             val kernel = binPath("libpocketnt.so")
-            val root = File(filesDir, "windows_wp81").takeIf { it.isDirectory } ?: driveDir()
+            val root = driveDir()
             appendLog("==> Probing ARM32 EXE: ${exe.name}")
             runBinary(listOf(kernel, "--root", root.absolutePath, "--wp81-probe", exe.absolutePath))
         }

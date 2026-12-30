@@ -99,6 +99,7 @@ class Windows(private val context: Context) {
 
     private val libraries = File(context.applicationInfo.nativeLibraryDir)
     private val unpacker = File(libraries, "libw10mpack.so").path
+    private val ffuExtractor = File(libraries, "libwp81ffu.so").path
 
     /** What the pack holds: the drive in `c`, and beside it security.bin and signed.tsv. Made by the unpacker, and complete if it is there. */
     val files = File(context.filesDir, "windows")
@@ -122,6 +123,9 @@ class Windows(private val context: Context) {
      * unpacking or Windows' first start is cut off, and the file may be on a stick that is gone by then. If it is there, it is whole.
      */
     private val chosen = File(context.filesDir, PACK)
+    private val chosenFfu = File(context.filesDir, FFU_FILE)
+    private val comingFfu = File(context.filesDir, "$FFU_FILE.part")
+    private val wp81Marker = File(files, ".wp81-ffu")
     private val chosenTag = File(context.filesDir, "$PACK.tag")
     private val chosenSha256 = File(context.filesDir, "$PACK.sha256")
     private val coming = File(context.filesDir, "$PACK.part")
@@ -156,6 +160,41 @@ class Windows(private val context: Context) {
     /** Whether a Windows drive image is currently unpacked on disk. */
     fun isImageInstalled(): Boolean = File(files, ".w10m-image").isFile
 
+    /** Whether the currently unpacked drive is a native Windows Phone 8.1 ARM32 (NT 6.3) MainOS image. */
+    fun isWp81Drive(): Boolean = wp81Marker.isFile || detectPeMachine(File(drive, "Windows/System32/ntdll.dll")) == 0x01C4
+
+    private fun detectPeMachine(peFile: File): Int {
+        if (!peFile.isFile || peFile.length() < 0x100) return 0
+        return runCatching {
+            RandomAccessFile(peFile, "r").use { raf ->
+                val mz = ByteArray(2)
+                raf.readFully(mz)
+                if (mz[0] != 'M'.code.toByte() || mz[1] != 'Z'.code.toByte()) return@use 0
+                raf.seek(0x3C)
+                val lfaBuf = ByteArray(4)
+                raf.readFully(lfaBuf)
+                val lfanew = ByteBuffer.wrap(lfaBuf).order(ByteOrder.LITTLE_ENDIAN).int.toLong()
+                if (lfanew <= 0 || lfanew + 6 > raf.length()) return@use 0
+                raf.seek(lfanew)
+                val pe = ByteArray(6)
+                raf.readFully(pe)
+                if (pe[0] != 'P'.code.toByte() || pe[1] != 'E'.code.toByte() || pe[2] != 0.toByte() || pe[3] != 0.toByte()) return@use 0
+                ByteBuffer.wrap(pe, 4, 2).order(ByteOrder.LITTLE_ENDIAN).short.toInt() and 0xFFFF
+            }
+        }.getOrDefault(0)
+    }
+
+    /** Checks bytes 4..15 for Microsoft FFU signature ("SignedImage " or "ImageFlash  "). */
+    private fun isFfuHeader(ch: FileChannel): Boolean {
+        if (ch.size() < 16) return false
+        val hdr = ByteBuffer.allocate(16)
+        ch.position(0)
+        while (hdr.hasRemaining() && ch.read(hdr) > 0) Unit
+        if (hdr.hasRemaining()) return false
+        val sig = String(hdr.array(), 4, 12, Charsets.ISO_8859_1)
+        return sig == "SignedImage " || sig == "ImageFlash  "
+    }
+
     /** Release tag and relative asset path on GitHub Releases for this APK build. */
     val imageTag: String = BuildConfig.IMAGE_TAG
     val imageAsset: String = BuildConfig.IMAGE_ASSET
@@ -176,6 +215,7 @@ class Windows(private val context: Context) {
      * only BEGUN is not taken up again by Windows, and the drive has to become as it was; see [unpack].
      */
     fun firstStart(): FirstStart {
+        if (isWp81Drive() && isImageInstalled()) return FirstStart.DONE
         val config = File(drive, "Windows/System32/config")
         return when {
             // The changes of the registry: Windows was started.
@@ -216,7 +256,7 @@ class Windows(private val context: Context) {
     }
 
     /** Whether Windows cannot start before a pack is downloaded or imported. */
-    fun lacksPack() = !packed && !chosen.isFile && ask() != Ask.UPDATE
+    fun lacksPack() = !packed && !chosen.isFile && !chosenFfu.isFile && ask() != Ask.UPDATE
 
     /** Tag of the currently unpacked image, or null if installed by an older app before tag tracking existed. */
     fun installedImageTag(): String? =
@@ -232,7 +272,8 @@ class Windows(private val context: Context) {
      * put off counts only with [evenSkipped].
      */
     fun hasImageUpdate(evenSkipped: Boolean = false): Boolean {
-        if (packed || ask() != Ask.UPDATE || chosen.isFile) return false
+        if (packed || ask() != Ask.UPDATE || chosen.isFile || chosenFfu.isFile) return false
+        if (isWp81Drive()) return false
         val installed = installedImageTag()
         val tagUpdate = installed != imageTag && installed != "$LOCAL_TAG_PREFIX$imageTag"
         if (tagUpdate && (evenSkipped || choices.getString(SKIPPED_IMAGE_TAG, null) != imageTag)) return true
@@ -579,57 +620,85 @@ class Windows(private val context: Context) {
     private fun parseContentRangeTotal(header: String?): Long? =
         header?.let { Regex("bytes\\s+\\*/(\\d+)").find(it)?.groupValues?.get(1)?.toLong() }
 
-    /** The name of a file that the user has chosen, and whether it can be a pack at all. Blocks; throws what the user is to be told. */
+    /** The name of a file that the user has chosen, and whether it can be a pack or Lumia FFU at all. Blocks; throws what the user is to be told. */
     fun check(pack: Uri): String {
         val source = context.contentResolver.openFileDescriptor(pack, "r") ?: throw FileNotFoundException("$pack")
-        ParcelFileDescriptor.AutoCloseInputStream(source).channel.use { if (source.statSize >= 0) endOf(it, source.statSize) }
+        ParcelFileDescriptor.AutoCloseInputStream(source).channel.use { ch ->
+            if (source.statSize >= 0 && !isFfuHeader(ch)) {
+                endOf(ch, source.statSize)
+            }
+        }
         return context.contentResolver.query(pack, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { if (it.moveToFirst()) it.getString(0) else null } ?: PACK
     }
 
     /** Whether the app ended while it copied a pack. Asked once: what there is of the copy goes. */
-    fun copyCutOff(): Boolean = coming.delete()
+    fun copyCutOff(): Boolean {
+        val a = coming.delete()
+        val b = comingFfu.delete()
+        return a || b
+    }
 
     /**
-     * Copies the pack that the user has chosen into the app. Blocks until it is there. How much is done is null as long
-     * as that cannot be said.
+     * Copies the pack (.w10p) or Lumia WP8.1 image (.ffu) that the user has chosen into the app. Blocks until it is there.
      */
     fun take(pack: Uri, progress: (Float?) -> Unit) {
         coming.delete()
+        comingFfu.delete()
         val source = context.contentResolver.openFileDescriptor(pack, "r") ?: throw FileNotFoundException("$pack")
+        var copiedFfu = false
         try {
             val size = source.statSize // less than 0: it comes through a pipe
             ParcelFileDescriptor.AutoCloseInputStream(source).channel.use { from ->
-                RandomAccessFile(coming, "rw").channel.use { to ->
-                    if (size >= 0) {
-                        // The end first: it says whether this is a pack, and how much is in it. So nobody waits for half a
-                        // gigabyte only to hear that it is the wrong file, or that there is no space.
-                        val end = endOf(from, size)
-                        from.position(end)
-                        to.position(end)
-                        copy(from, to, size - end) {}
-                        val unpacked = look(coming)
-                        chosen.delete()
-                        // How much an update needs only the unpacker can say, and the same goes for what was begun already.
-                        val need = end + RESERVE + if (ask() == Ask.INSTALL && !part.exists()) unpacked else 0
-                        if (context.filesDir.usableSpace < need) throw IOException(tooFull(context.filesDir.usableSpace, need))
+                val ffu = size >= 16 && isFfuHeader(from)
+                copiedFfu = ffu
+                if (ffu) {
+                    val need = size + FFU_RESERVE
+                    if (context.filesDir.usableSpace < need) throw IOException(tooFull(context.filesDir.usableSpace, need))
+                    RandomAccessFile(comingFfu, "rw").channel.use { to ->
                         from.position(0)
                         to.position(0)
-                        copy(from, to, end) { progress(it.toFloat() / end) }
-                    } else {
-                        copy(from, to, Long.MAX_VALUE) {}
-                        look(coming)
+                        copy(from, to, size) { progress(it.toFloat() / size) }
+                        to.force(true)
                     }
-                    to.force(true)
+                    chosen.delete()
+                    chosenFfu.delete()
+                } else {
+                    RandomAccessFile(coming, "rw").channel.use { to ->
+                        if (size >= 0) {
+                            val end = endOf(from, size)
+                            from.position(end)
+                            to.position(end)
+                            copy(from, to, size - end) {}
+                            val unpacked = look(coming)
+                            chosen.delete()
+                            chosenFfu.delete()
+                            val need = end + RESERVE + if (ask() == Ask.INSTALL && !part.exists()) unpacked else 0
+                            if (context.filesDir.usableSpace < need) throw IOException(tooFull(context.filesDir.usableSpace, need))
+                            from.position(0)
+                            to.position(0)
+                            copy(from, to, end) { progress(it.toFloat() / end) }
+                        } else {
+                            copy(from, to, Long.MAX_VALUE) {}
+                            look(coming)
+                        }
+                        to.force(true)
+                    }
                 }
             }
-            if (!coming.renameTo(chosen)) throw IOException("$chosen")
+            if (copiedFfu) {
+                if (!comingFfu.renameTo(chosenFfu)) throw IOException("$chosenFfu")
+                chosenTag.writeText("${LOCAL_TAG_PREFIX}wp81-ffu")
+            } else {
+                if (!coming.renameTo(chosen)) throw IOException("$chosen")
+                chosenTag.writeText("$LOCAL_TAG_PREFIX$imageTag")
+            }
             downloading.delete()
             downloadingTag.delete()
-            chosenTag.writeText("$LOCAL_TAG_PREFIX$imageTag")
             chosenSha256.delete()
             choices.edit().remove(SKIPPED_IMAGE_TAG).remove(SKIPPED_IMAGE_SHA256).apply()
         } finally {
             coming.delete()
+            comingFfu.delete()
         }
     }
 
@@ -692,6 +761,38 @@ class Windows(private val context: Context) {
      * as that cannot be said.
      */
     fun unpack(started: (Process) -> Unit, progress: (Work, Float?) -> Unit) {
+        if (!packed && chosenFfu.isFile) {
+            progress(Work.UNPACK, null)
+            files.mkdirs()
+            drive.deleteRecursively()
+            drive.mkdirs()
+            val process = ProcessBuilder(
+                listOf(ffuExtractor, "extract", chosenFfu.path, drive.path, "--partition", "MainOS"),
+            ).redirectError(unpackLog).start()
+            started(process)
+            var lastError: String? = null
+            val doneRegex = Regex("^PROGRESS\\s+(\\d+)\\s+")
+            process.inputStream.bufferedReader().forEachLine { line ->
+                val m = doneRegex.find(line)
+                if (m != null) {
+                    val count = m.groupValues[1].toFloatOrNull() ?: 0f
+                    progress(Work.UNPACK, (count / 6000f).coerceIn(0f, 0.99f))
+                } else if (line.startsWith("DONE")) {
+                    progress(Work.UNPACK, 1f)
+                } else if (line.contains("error", ignoreCase = true)) {
+                    lastError = line
+                }
+            }
+            val code = process.waitFor()
+            if (code != 0) throw IOException(lastError ?: context.getString(R.string.unpack_ended, code))
+            runCatching { wp81Marker.writeText("wp81-ffu\n") }
+            runCatching { File(files, ".w10m-image").writeText("wp81-ffu\n") }
+            runCatching { installedTagFile.writeText("wp81-ffu") }
+            runCatching { installedSha256File.delete() }
+            chosenFfu.delete()
+            chosenTag.delete()
+            return
+        }
         val (pack, at, size) = if (packed) {
             // From a build without them, which this one has taken the place of.
             chosen.delete()
@@ -725,6 +826,7 @@ class Windows(private val context: Context) {
         val code = process.waitFor()
         if (code != 0) throw IOException(error?.let(::plainly) ?: context.getString(R.string.unpack_ended, code))
         if (files.isDirectory) {
+            wp81Marker.delete()
             if (!pendingTag.isNullOrEmpty()) runCatching { installedTagFile.writeText(pendingTag) }
             if (!pendingSha.isNullOrEmpty()) runCatching { installedSha256File.writeText(pendingSha) }
             else if (pendingTag != null) runCatching { installedSha256File.delete() }
@@ -872,6 +974,7 @@ class Windows(private val context: Context) {
             File(libraries, "libpocketnt.so").path,
             "--root", drive.path, "--log", kernelLog.path,
         )
+        if (isWp81Drive()) cmd += "--wp81"
         if (verboseLog) cmd += "-v"
         cmd += listOf("--no-console", "--session", socket, "--boot")
         return ProcessBuilder(cmd).directory(context.filesDir).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(kernelLog)).apply {
@@ -1115,6 +1218,8 @@ class Windows(private val context: Context) {
     companion object {
         /** The asset, and the copy. */
         private const val PACK = "windows.w10p"
+        private const val FFU_FILE = "windows.ffu"
+        private const val FFU_RESERVE = 1536L shl 20
         /** The programs of the kernel, as they are in the APK. */
         private val KERNEL = setOf("libpocketnt.so", "libpntgpu.so")
         private const val OVERLAY_DIR = "overlay"

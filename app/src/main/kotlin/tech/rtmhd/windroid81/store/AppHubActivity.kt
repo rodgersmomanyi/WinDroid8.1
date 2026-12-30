@@ -7,9 +7,8 @@ import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.util.TypedValue
-import android.view.Gravity
-import android.view.View
 import android.view.ViewGroup
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -22,15 +21,21 @@ import tech.rtmhd.windroid81.games.GamesHubActivity
 import tech.rtmhd.windroid81.metro.Wp81Sounds
 import tech.rtmhd.windroid81.metro.Wp81Theme
 import java.io.File
+import java.util.concurrent.Executors
 
 /**
- * Offline XAP / APPX App & Game Store Hub for WinDroid8.1.
- * Tabs: PREINSTALLED | SIDELOADED | IMPORT & QUEUE.
+ * Live Store & Offline XAP / APPX App Hub for WinDroid8.1.
+ * Tabs: LIVE STORE | PREINSTALLED | SIDELOADED | IMPORT & QUEUE.
  */
 class AppHubActivity : Activity() {
     private var tab = 0
     private lateinit var content: LinearLayout
     private val tabBtns = mutableListOf<TextView>()
+    private val pool = Executors.newSingleThreadExecutor()
+
+    private var wp81FeedSummary = "Checking Zinc RSS…"
+    private var w10mFeedSummary = "Checking Zinc RSS…"
+    private var feedsLoaded = false
 
     companion object {
         private const val REQ_IMPORT = 9101
@@ -54,16 +59,16 @@ class AppHubActivity : Activity() {
         }
 
         val title = TextView(this).apply {
-            text = "app & xap hub"
+            text = "live store & hub"
             setTextColor(fg)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 30f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
             typeface = Wp81Theme.lightTypeface()
         }
         root.addView(title)
 
-        // Pivot tabs (classic WP8.1 style)
+        // Pivot tabs (classic WP8.1 horizontal pivot)
         val pivot = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        listOf("preinstalled", "sideloaded", "import & queue").forEachIndexed { i, label ->
+        listOf("live store", "preinstalled", "sideloaded", "import").forEachIndexed { i, label ->
             val tv = TextView(this).apply {
                 text = label
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
@@ -78,7 +83,10 @@ class AppHubActivity : Activity() {
             tabBtns += tv
             pivot.addView(tv)
         }
-        root.addView(pivot)
+        root.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(pivot)
+        })
 
         content = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         val scroll = ScrollView(this).apply {
@@ -89,6 +97,52 @@ class AppHubActivity : Activity() {
         Wp81Theme.applyInsets(root, 14, 10, 14, 10)
         setContentView(root)
         render()
+        loadLiveStoreFeeds()
+    }
+
+    private fun loadLiveStoreFeeds() {
+        if (feedsLoaded) return
+        feedsLoaded = true
+        pool.execute {
+            val wp = LiveStoreHelper.fetchZincRssSummary(LiveStoreHelper.ZINC_RSS_WP81)
+            val w10 = LiveStoreHelper.fetchZincRssSummary(LiveStoreHelper.ZINC_RSS_W10M)
+            wp81FeedSummary = wp.getOrElse { "Offline (${it.message?.take(48)})" }
+            w10mFeedSummary = w10.getOrElse { "Offline (${it.message?.take(48)})" }
+            runOnUiThread { if (!isDestroyed && tab == 0) render() }
+        }
+    }
+
+    private fun openInBrowser(url: String) {
+        startActivity(Intent(this, MetroBrowserActivity::class.java).apply {
+            putExtra(MetroBrowserActivity.EXTRA_URL, url)
+        })
+    }
+
+    private fun installLiveStorePackage(url: String, fallbackName: String, label: String) {
+        Toast.makeText(this, "Fetching $label from store.live.net.co…", Toast.LENGTH_SHORT).show()
+        pool.execute {
+            val res = LiveStoreHelper.downloadAndQueue(this, url, fallbackName) { msg ->
+                runOnUiThread { Toast.makeText(this, msg, Toast.LENGTH_SHORT).show() }
+            }
+            runOnUiThread {
+                res.fold(
+                    onSuccess = { file ->
+                        Toast.makeText(this, "Ready: ${file.name} — opening installer", Toast.LENGTH_SHORT).show()
+                        startActivity(Intent(this, InstallActivity::class.java).apply {
+                            putExtra(InstallActivity.EXTRA_LOCAL_FILE, file.absolutePath)
+                        })
+                    },
+                    onFailure = { err ->
+                        Toast.makeText(
+                            this,
+                            "Opening in Chromium Mobile (${err.message?.take(48)}) — tap Download to auto-install",
+                            Toast.LENGTH_LONG,
+                        ).show()
+                        openInBrowser(url)
+                    },
+                )
+            }
+        }
     }
 
     private fun render() {
@@ -98,9 +152,10 @@ class AppHubActivity : Activity() {
         content.removeAllViews()
 
         when (tab) {
-            0 -> renderPreinstalled(accent, fg)
-            1 -> renderSideloaded(accent, fg)
-            2 -> renderImportQueue(accent, fg)
+            0 -> renderLiveStore(accent, fg)
+            1 -> renderPreinstalled(accent, fg)
+            2 -> renderSideloaded(accent, fg)
+            3 -> renderImportQueue(accent, fg)
         }
     }
 
@@ -125,15 +180,93 @@ class AppHubActivity : Activity() {
             }
         }
 
+    private fun renderLiveStore(accent: Int, fg: Int) {
+        val autoOn = LiveStoreHelper.isAutoPreinstallEnabled(this)
+        content.addView(card(
+            "One Live — Live Store (Community Store)",
+            "800+ apps & games for Windows Phone 8.1 & Windows 10 Mobile.\n" +
+                "WP8.1 feed: $wp81FeedSummary\n" +
+                "W10M feed: $w10mFeedSummary\n" +
+                "Auto-preinstall on first boot: ${if (autoOn) "ON" else "OFF"}",
+            0xFF0050EF.toInt(),
+        ) {
+            openInBrowser(LiveStoreHelper.WEB_PORTAL_URL)
+        })
+
+        content.addView(card(
+            "Install Live Store for Windows 10 Mobile",
+            "Downloads official .appxbundle (app/580, MinVersion 10.0.14393.0) from store.live.net.co and queues it in Developer Mode.",
+            0xFF008A00.toInt(),
+        ) {
+            installLiveStorePackage(LiveStoreHelper.W10M_APP_URL, "LiveStore_W10M.appxbundle", "Live Store W10M")
+        })
+
+        content.addView(card(
+            "Install Live Store for Windows Phone 8.1",
+            "Downloads official .xap (app/145, v1.5.x) from store.live.net.co & stages into AutoInstall for WP8.1 ARM32.",
+            0xFFA20025.toInt(),
+        ) {
+            installLiveStorePackage(LiveStoreHelper.WP81_APP_URL, "LiveStore_WP81.xap", "Live Store WP8.1")
+        })
+
+        content.addView(card(
+            "Browse Live Store Web Portal",
+            "Open store.live.net.co in Chromium Mobile. Any .xap / .appx / .appxbundle download automatically opens WinDroid's installer!",
+            0xFF1BA1E2.toInt(),
+        ) {
+            openInBrowser(LiveStoreHelper.WEB_PORTAL_URL)
+        })
+
+        content.addView(card(
+            "Live Store Dev Center",
+            "Publish or manage your own WP8.1, UWP, and Windows 8.1 packages at store-dev.live.net.co.",
+            0xFF6A00FF.toInt(),
+        ) {
+            openInBrowser(LiveStoreHelper.DEV_CENTER_URL)
+        })
+
+        content.addView(card(
+            "One Live Network (W10M & WP8.1)",
+            "Tap to open One Live Network for Windows 10 Mobile (app/764). WP8.1 version is at store.live.net.co/app/804.",
+            0xFF00ABA9.toInt(),
+        ) {
+            openInBrowser(LiveStoreHelper.W10M_NET_URL)
+        })
+
+        content.addView(card(
+            "WP8.1 Setup Guide & CMD Injector",
+            "One Live Help article #1 (requires CMD Injector on physical/native WP8.1 devices to deploy XAPs). Tap to read guide.",
+            0xFF647687.toInt(),
+        ) {
+            openInBrowser(LiveStoreHelper.HELP_GUIDE_URL)
+        })
+
+        content.addView(card(
+            "Get CMD Injector (WP8.1 GitHub)",
+            "Required companion for Live Store on native Windows Phone 8.1 builds (github.com/fadilfadz01/CMD.Injector_WP8).",
+            accent,
+        ) {
+            openInBrowser(LiveStoreHelper.CMD_INJECTOR_URL)
+        })
+
+        content.addView(TextView(this).apply {
+            text = "Live Store is developed and operated by One Live & MARMAK (not bundled in git; downloaded live from official CDN). Using Live Store is subject to its Terms of Use at policies.onelive.me/legal/livestore/termsofuse."
+            setTextColor(Wp81Theme.subColor(this@AppHubActivity))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            setPadding(0, Wp81Theme.dp(this@AppHubActivity, 6), 0, Wp81Theme.dp(this@AppHubActivity, 14))
+            setOnClickListener { openInBrowser(LiveStoreHelper.TERMS_URL) }
+        })
+    }
+
     private fun renderPreinstalled(accent: Int, fg: Int) {
-        content.addView(card("Browser+ (Chromium + Lite Mode)", "Modern 2026 web engine with Opera Mini-style data saver, ad/tracker blocker, multi-tabs & WP8.1 bottom bar.", 0xFF1BA1E2.toInt()) {
+        content.addView(card("Browser+ (Chromium + Lite Mode)", "Modern 2026 web engine with Opera Mini-style data saver, ad/tracker blocker, multi-tabs & Live Store auto-sideload.", 0xFF1BA1E2.toInt()) {
             startActivity(Intent(this, MetroBrowserActivity::class.java))
         })
         content.addView(card("Games Hub (8 Playable Native Games)", "Snake, 2048, Block Drop (Tetris), Minesweeper, Solitaire, Chess (AI & 2P), Brick Breaker, Flappy Tile.", 0xFF008A00.toInt()) {
             startActivity(Intent(this, GamesHubActivity::class.java))
         })
-        content.addView(card("Legacy Opera Mini .XAP Support", "Note: Official Opera Mini WP8.1 proxy servers are largely retired on modern TLS 1.3 sites. Use Browser+ Lite Mode for real modern browsing, or import your own Opera Mini .xap under 'import & queue'.", 0xFF647687.toInt()) {
-            tab = 2; render()
+        content.addView(card("Legacy Opera Mini .XAP Support", "Note: Official Opera Mini WP8.1 proxy servers are largely retired on modern TLS 1.3 sites. Use Browser+ Lite Mode for real modern browsing, or import your own Opera Mini .xap under 'import'.", 0xFF647687.toInt()) {
+            tab = 3; render()
         })
         content.addView(card("WinDroid Package Installer", "Forward any .appx, .appxbundle, .msix, .xap, .cer, or .zip directly to WinDroid's Developer Mode installer.", accent) {
             startActivity(Intent(this, InstallActivity::class.java))
@@ -145,7 +278,7 @@ class AppHubActivity : Activity() {
         val files = dir.listFiles()?.filter { it.isFile && !it.name.endsWith(".json") }.orEmpty()
         if (files.isEmpty()) {
             content.addView(TextView(this).apply {
-                text = "No sideloaded .xap or .appx packages imported yet.\n\nSwitch to 'import & queue' to pick a package from Android storage."
+                text = "No sideloaded .xap or .appx packages imported yet.\n\nUse the 'live store' tab or 'import' tab to add packages."
                 setTextColor(Wp81Theme.subColor(this@AppHubActivity))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 setPadding(0, Wp81Theme.dp(this@AppHubActivity, 16), 0, 0)
@@ -162,7 +295,7 @@ class AppHubActivity : Activity() {
             }
             content.addView(card(title, desc, accent) {
                 startActivity(Intent(this, InstallActivity::class.java).apply {
-                    data = Uri.fromFile(f)
+                    putExtra(InstallActivity.EXTRA_LOCAL_FILE, f.absolutePath)
                 })
             })
         }
@@ -201,7 +334,7 @@ class AppHubActivity : Activity() {
             val info = XapInspector.inspect(dst).getOrNull()
             appendQueue(dst.name, info)
             Toast.makeText(this, "Staged ${info?.title ?: dst.name}", Toast.LENGTH_LONG).show()
-            tab = 1
+            tab = 2
             render()
         }.onFailure {
             Toast.makeText(this, "Import failed: ${it.message}", Toast.LENGTH_LONG).show()
@@ -220,5 +353,10 @@ class AppHubActivity : Activity() {
             put("timestamp", System.currentTimeMillis())
         })
         qf.writeText(arr.toString(2))
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        pool.shutdownNow()
     }
 }

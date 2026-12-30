@@ -239,9 +239,44 @@ NTSTATUS map_pe32_armnt(const std::string& host_path, u32& base_out, ImageInfo& 
     return st::SUCCESS;
 }
 
+u32 load_file_guest32_ro(const std::string& path) {
+    int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat sb{};
+    if (::fstat(fd, &sb) != 0 || sb.st_size <= 0) {
+        ::close(fd);
+        return 0;
+    }
+    u32 base = 0;
+    const u32 sz = round_up(static_cast<u32>(sb.st_size), 4096u);
+    if (!nt_success(alloc_guest32(base, sz, PAGE_READWRITE))) {
+        ::close(fd);
+        return 0;
+    }
+    pread_all(fd, reinterpret_cast<void*>(static_cast<uintptr_t>(base)), static_cast<size_t>(sb.st_size), 0);
+    ::close(fd);
+    u64 b = base, s = sz;
+    u32 old = 0;
+    AddressSpace::get().protect(b, s, PAGE_READONLY, old);
+    return base;
+}
+
+std::string find_sys32_file(const std::string& root_dir, const char* name) {
+    const std::string candidates[] = {
+        root_dir + "/Windows/System32/" + name,
+        root_dir + "/windows/system32/" + name,
+        root_dir + "/Windows/system32/" + name,
+    };
+    for (const auto& p : candidates) {
+        if (::access(p.c_str(), R_OK) == 0) return p;
+    }
+    return {};
+}
+
 NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
                           const std::u16string& image_path, const std::u16string& cmdline,
-                          u32& peb_out, u32& teb_out, u32& stack_top_out) {
+                          u32& peb_out, u32& teb_out, u32& stack_top_out,
+                          const std::string& root_dir) {
     u32 meta_base = 0;
     NTSTATUS s = alloc_guest32(meta_base, 0x10000, PAGE_READWRITE);
     if (!nt_success(s)) return s;
@@ -271,6 +306,33 @@ NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
     peb->ImageSubsystemMinorVersion = img.subsystem_minor;
     peb->HeapSegmentReserve = 0x100000;
     peb->HeapSegmentCommit = 0x2000;
+    peb->MaximumNumberOfHeaps = 16;
+    peb->ProcessHeaps = meta_base + 0x400;
+
+    if (!root_dir.empty()) {
+        const std::string apiset_path = find_sys32_file(root_dir, "apisetschema.dll");
+        if (!apiset_path.empty()) {
+            auto bytes = pe_section_bytes(apiset_path, ".apiset");
+            if (!bytes.empty()) {
+                u32 am = 0;
+                if (nt_success(alloc_guest32(am, static_cast<u32>(bytes.size()), PAGE_READWRITE))) {
+                    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(am)), bytes.data(), bytes.size());
+                    peb->ApiSetMap = am;
+                    PN_INFO("[wp81] mapped ApiSetMap (%zu bytes) at 0x%08x", bytes.size(), am);
+                }
+            }
+        }
+        const std::string acp_path = find_sys32_file(root_dir, "C_1252.NLS");
+        const std::string case_path = find_sys32_file(root_dir, "l_intl.nls");
+        if (!acp_path.empty()) {
+            const u32 acp = load_file_guest32_ro(acp_path);
+            peb->AnsiCodePageData = acp;
+            peb->OemCodePageData = acp;
+        }
+        if (!case_path.empty()) {
+            peb->UnicodeCaseTableData = load_file_guest32_ro(case_path);
+        }
+    }
 
     auto* params = reinterpret_cast<RtlUserProcessParameters32*>(static_cast<uintptr_t>(params_addr));
     std::memset(params, 0, sizeof(RtlUserProcessParameters32));

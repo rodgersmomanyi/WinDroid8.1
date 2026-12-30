@@ -623,18 +623,32 @@ class MetroBrowserActivity : Activity() {
     }
 
     private fun downloadToWindows(url: String) {
-        val winDownloads = File(filesDir, "windows/Data/Users/Public/Downloads").apply { mkdirs() }
-        val fileName = Uri.parse(url).lastPathSegment?.takeIf { it.isNotBlank() } ?: "download_${System.currentTimeMillis()}"
-        val dst = File(winDownloads, fileName)
-        Toast.makeText(this, "Downloading $fileName…", Toast.LENGTH_SHORT).show()
+        val rawPath = Uri.parse(url).path.orEmpty()
+        val pathLeaf = rawPath.substringAfterLast('/').takeIf { it.isNotBlank() }
+        val fileName = pathLeaf ?: Uri.parse(url).lastPathSegment?.takeIf { it.isNotBlank() } ?: "download_${System.currentTimeMillis()}"
+        val ext = fileName.substringAfterLast('.', "").lowercase()
+        val isPackage = ext in setOf("xap", "appx", "appxbundle", "msix", "msixbundle", "cer")
+        val targetDir = if (isPackage) {
+            File(cacheDir, "downloads").apply { mkdirs() }
+        } else {
+            File(filesDir, "windows/Data/Users/Public/Downloads").apply { mkdirs() }
+        }
+        val dst = File(targetDir, fileName)
+        Toast.makeText(this, if (isPackage) "Downloading package $fileName…" else "Downloading $fileName…", Toast.LENGTH_SHORT).show()
         val taskId = TaskMonitor.start("Download: $fileName")
         dlPool.execute {
             val ok = runCatching {
                 val conn = URL(url).openConnection() as HttpURLConnection
-                conn.connectTimeout = 10_000
-                conn.readTimeout = 30_000
+                conn.connectTimeout = 12_000
+                conn.readTimeout = 45_000
+                conn.setRequestProperty(
+                    "User-Agent",
+                    "Mozilla/5.0 (Linux; Android 14; Pixel 7 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36",
+                )
+                val cookies = CookieManager.getInstance().getCookie(url)
+                if (!cookies.isNullOrBlank()) conn.setRequestProperty("Cookie", cookies)
                 conn.inputStream.use { input ->
-                    dst.outputStream().use { output -> input.copyTo(output) }
+                    dst.outputStream().use { output -> input.copyTo(output, 64 * 1024) }
                 }
                 true
             }.getOrDefault(false)
@@ -642,7 +656,14 @@ class MetroBrowserActivity : Activity() {
             runOnUiThread {
                 if (ok) {
                     BrowserStore.recordDownload(this, BrowserStore.DownloadEntry(fileName, dst.absolutePath, url, dst.length(), System.currentTimeMillis()))
-                    Toast.makeText(this, "Saved to C:\\Data\\Users\\Public\\Downloads\\$fileName", Toast.LENGTH_LONG).show()
+                    if (isPackage) {
+                        Toast.makeText(this, "Opening $fileName in WinDroid Installer…", Toast.LENGTH_SHORT).show()
+                        startActivity(Intent(this, run.w10m.app.InstallActivity::class.java).apply {
+                            putExtra(run.w10m.app.InstallActivity.EXTRA_LOCAL_FILE, dst.absolutePath)
+                        })
+                    } else {
+                        Toast.makeText(this, "Saved to C:\\Data\\Users\\Public\\Downloads\\$fileName", Toast.LENGTH_LONG).show()
+                    }
                 } else {
                     runCatching {
                         val req = DownloadManager.Request(Uri.parse(url)).setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)

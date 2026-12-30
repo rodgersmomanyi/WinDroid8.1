@@ -32,6 +32,8 @@ object BrowserStore {
     )
 
     private val DEFAULT_BOOKMARKS = listOf(
+        Bookmark("Live Store", "https://store.live.net.co/"),
+        Bookmark("Live Store Dev Center", "https://store-dev.live.net.co/"),
         Bookmark("WinDroid8.1 GitHub", "https://github.com/rodgersmomanyi/WinDroid8.1"),
         Bookmark("DuckDuckGo Lite", "https://lite.duckduckgo.com/lite/"),
         Bookmark("Wikipedia Mobile", "https://en.m.wikipedia.org"),

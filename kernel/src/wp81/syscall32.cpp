@@ -10,13 +10,16 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <initializer_list>
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include "../image.hpp"
 #include "../log.hpp"
 #include "../syscall.hpp"
+#include "../thread.hpp"
 #include "../vm.hpp"
 
 namespace pn::wp81 {
@@ -345,7 +348,542 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     }
 
     if (std::strcmp(name, "NtClose") == 0) {
+        if (!t_self) return st::SUCCESS;
+        const u32 h = arg32(r, sp, 0);
+        Handler fn = find_syscall_handler("NtClose");
+        if (!fn) return st::SUCCESS;
+        ucontext_t uc{};
+        uc.uc_mcontext.regs[0] = (h >= 0xFFFFFFF0u) ? static_cast<u64>(static_cast<i64>(static_cast<i32>(h))) : static_cast<u64>(h);
+        Call c{&uc, t_self};
+        return static_cast<NTSTATUS>(fn(c));
+    }
+
+    // ---- Phase 2: 32->64 NT 6.3 thunking into PocketNT kernel/src/nt/* handlers ----
+    if (!t_self) {
+        handled = false;
+        return st::NOT_IMPLEMENTED;
+    }
+
+    auto expand_handle = [](u32 h) -> u64 {
+        return (h >= 0xFFFFFFF0u) ? static_cast<u64>(static_cast<i64>(static_cast<i32>(h))) : static_cast<u64>(h);
+    };
+
+    auto call_nt64 = [](const char* nt_name, std::initializer_list<u64> args) -> NTSTATUS {
+        Handler fn = find_syscall_handler(nt_name);
+        if (!fn) return st::NOT_IMPLEMENTED;
+        ucontext_t uc{};
+        u64 stack_args[16]{};
+        size_t i = 0;
+        for (u64 a : args) {
+            if (i < 8) uc.uc_mcontext.regs[i] = a;
+            else if (i - 8 < 16) stack_args[i - 8] = a;
+            ++i;
+        }
+        uc.uc_mcontext.sp = reinterpret_cast<uintptr_t>(stack_args);
+        Call c{&uc, t_self};
+        return static_cast<NTSTATUS>(fn(c));
+    };
+
+    struct ThunkScratch {
+        u8* base = nullptr;
+        size_t used = 0;
+        static constexpr size_t kSize = 0x10000;
+        void reset() {
+            if (!base) {
+                u32 addr = 0;
+                if (nt_success(alloc_guest32(addr, kSize, PAGE_READWRITE))) {
+                    base = reinterpret_cast<u8*>(static_cast<uintptr_t>(addr));
+                }
+            }
+            used = 0;
+        }
+        template <typename T>
+        T* alloc(size_t count = 1) {
+            used = (used + 15u) & ~15u;
+            const size_t bytes = sizeof(T) * count;
+            if (!base || used + bytes > kSize) return nullptr;
+            auto* p = reinterpret_cast<T*>(base + used);
+            std::memset(p, 0, bytes);
+            used += bytes;
+            return p;
+        }
+    };
+    thread_local ThunkScratch scratch;
+    scratch.reset();
+
+    auto widen_ustr = [&](u32 us32_addr) -> u64 {
+        if (!us32_addr || !is_valid_mem32(us32_addr, sizeof(UnicodeString32))) return 0;
+        UnicodeString32 u32s{};
+        std::memcpy(&u32s, reinterpret_cast<const void*>(static_cast<uintptr_t>(us32_addr)), sizeof(u32s));
+        auto* u64s = scratch.alloc<UnicodeString>(1);
+        if (!u64s) return 0;
+        u64s->Length = u32s.Length;
+        u64s->MaximumLength = u32s.MaximumLength;
+        u64s->Buffer = static_cast<u64>(u32s.Buffer);
+        return reinterpret_cast<u64>(u64s);
+    };
+
+    auto widen_oa = [&](u32 oa32_addr) -> u64 {
+        if (!oa32_addr || !is_valid_mem32(oa32_addr, sizeof(ObjectAttributes32))) return 0;
+        ObjectAttributes32 a32{};
+        std::memcpy(&a32, reinterpret_cast<const void*>(static_cast<uintptr_t>(oa32_addr)), sizeof(a32));
+        auto* a64 = scratch.alloc<ObjectAttributes>(1);
+        if (!a64) return 0;
+        a64->Length = sizeof(ObjectAttributes);
+        a64->RootDirectory = expand_handle(a32.RootDirectory);
+        a64->ObjectName = a32.ObjectName ? widen_ustr(a32.ObjectName) : 0;
+        a64->Attributes = a32.Attributes;
+        a64->SecurityDescriptor = static_cast<u64>(a32.SecurityDescriptor);
+        a64->SecurityQualityOfService = static_cast<u64>(a32.SecurityQualityOfService);
+        return reinterpret_cast<u64>(a64);
+    };
+
+    auto narrow_iosb = [](u32 iosb32_addr) -> u64 {
+        return iosb32_addr ? (static_cast<u64>(iosb32_addr) | kNarrowBlock) : 0;
+    };
+
+    // -- File I/O --
+    if (std::strcmp(name, "NtCreateFile") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64("NtCreateFile", {
+            reinterpret_cast<u64>(h64),
+            arg32(r, sp, 1),
+            widen_oa(arg32(r, sp, 2)),
+            narrow_iosb(arg32(r, sp, 3)),
+            arg32(r, sp, 4),
+            arg32(r, sp, 5),
+            arg32(r, sp, 6),
+            arg32(r, sp, 7),
+            arg32(r, sp, 8),
+            arg32(r, sp, 9),
+            arg32(r, sp, 10),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtOpenFile") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64("NtOpenFile", {
+            reinterpret_cast<u64>(h64),
+            arg32(r, sp, 1),
+            widen_oa(arg32(r, sp, 2)),
+            narrow_iosb(arg32(r, sp, 3)),
+            arg32(r, sp, 4),
+            arg32(r, sp, 5),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtReadFile") == 0 || std::strcmp(name, "NtWriteFile") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            expand_handle(arg32(r, sp, 1)),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            narrow_iosb(arg32(r, sp, 4)),
+            arg32(r, sp, 5),
+            arg32(r, sp, 6),
+            arg32(r, sp, 7),
+            arg32(r, sp, 8),
+        });
+    }
+    if (std::strcmp(name, "NtQueryInformationFile") == 0 || std::strcmp(name, "NtSetInformationFile") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            narrow_iosb(arg32(r, sp, 1)),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+        });
+    }
+    if (std::strcmp(name, "NtQueryAttributesFile") == 0 || std::strcmp(name, "NtQueryFullAttributesFile") == 0) {
+        return call_nt64(name, {
+            widen_oa(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+        });
+    }
+    if (std::strcmp(name, "NtQueryDirectoryFile") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            expand_handle(arg32(r, sp, 1)),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            narrow_iosb(arg32(r, sp, 4)),
+            arg32(r, sp, 5),
+            arg32(r, sp, 6),
+            arg32(r, sp, 7),
+            arg32(r, sp, 8),
+            widen_ustr(arg32(r, sp, 9)),
+            arg32(r, sp, 10),
+        });
+    }
+    if (std::strcmp(name, "NtDeviceIoControlFile") == 0 || std::strcmp(name, "NtFsControlFile") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            expand_handle(arg32(r, sp, 1)),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            narrow_iosb(arg32(r, sp, 4)),
+            arg32(r, sp, 5),
+            arg32(r, sp, 6),
+            arg32(r, sp, 7),
+            arg32(r, sp, 8),
+            arg32(r, sp, 9),
+        });
+    }
+
+    // -- Sections / DLL mapping --
+    if (std::strcmp(name, "NtCreateSection") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64("NtCreateSection", {
+            reinterpret_cast<u64>(h64),
+            arg32(r, sp, 1),
+            widen_oa(arg32(r, sp, 2)),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+            arg32(r, sp, 5),
+            expand_handle(arg32(r, sp, 6)),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtOpenSection") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64("NtOpenSection", {
+            reinterpret_cast<u64>(h64),
+            arg32(r, sp, 1),
+            widen_oa(arg32(r, sp, 2)),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtMapViewOfSection") == 0) {
+        const u32 base_ptr = arg32(r, sp, 2);
+        const u32 view_ptr = arg32(r, sp, 6);
+        auto* base64 = scratch.alloc<u64>(1);
+        auto* view64 = scratch.alloc<u64>(1);
+        if (!base64 || !view64) return st::NO_MEMORY;
+        *base64 = (base_ptr && is_valid_mem32(base_ptr, 4)) ? read_u32(base_ptr) : 0;
+        *view64 = (view_ptr && is_valid_mem32(view_ptr, 4)) ? read_u32(view_ptr) : 0;
+        u64 zero_bits = arg32(r, sp, 3);
+        if (zero_bits == 0) zero_bits = 1;  // Keep mapped views < 2 GB (32-bit WP8.1 user space)
+        NTSTATUS s = call_nt64("NtMapViewOfSection", {
+            expand_handle(arg32(r, sp, 0)),
+            expand_handle(arg32(r, sp, 1)),
+            reinterpret_cast<u64>(base64),
+            zero_bits,
+            arg32(r, sp, 4),
+            arg32(r, sp, 5),
+            reinterpret_cast<u64>(view64),
+            arg32(r, sp, 7),
+            arg32(r, sp, 8),
+            arg32(r, sp, 9),
+        });
+        if (base_ptr && is_writable_mem32(base_ptr, 4)) write_u32(base_ptr, static_cast<u32>(*base64));
+        if (view_ptr && is_writable_mem32(view_ptr, 4)) write_u32(view_ptr, static_cast<u32>(*view64));
+        return s;
+    }
+    if (std::strcmp(name, "NtUnmapViewOfSection") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1)});
+    }
+    if (std::strcmp(name, "NtQuerySection") == 0) {
+        const u32 ret_ptr = arg32(r, sp, 4);
+        auto* ret64 = scratch.alloc<u64>(1);
+        NTSTATUS s = call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            ret_ptr && ret64 ? reinterpret_cast<u64>(ret64) : 0,
+        });
+        if (ret_ptr && ret64 && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, static_cast<u32>(*ret64));
+        return s;
+    }
+
+    // -- Registry --
+    if (std::strcmp(name, "NtOpenKey") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64("NtOpenKey", {
+            reinterpret_cast<u64>(h64),
+            arg32(r, sp, 1),
+            widen_oa(arg32(r, sp, 2)),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtOpenKeyEx") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64("NtOpenKeyEx", {
+            reinterpret_cast<u64>(h64),
+            arg32(r, sp, 1),
+            widen_oa(arg32(r, sp, 2)),
+            arg32(r, sp, 3),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtCreateKey") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64("NtCreateKey", {
+            reinterpret_cast<u64>(h64),
+            arg32(r, sp, 1),
+            widen_oa(arg32(r, sp, 2)),
+            arg32(r, sp, 3),
+            widen_ustr(arg32(r, sp, 4)),
+            arg32(r, sp, 5),
+            arg32(r, sp, 6),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtQueryValueKey") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            widen_ustr(arg32(r, sp, 1)),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+            arg32(r, sp, 5),
+        });
+    }
+    if (std::strcmp(name, "NtSetValueKey") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            widen_ustr(arg32(r, sp, 1)),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+            arg32(r, sp, 5),
+        });
+    }
+    if (std::strcmp(name, "NtEnumerateKey") == 0 || std::strcmp(name, "NtEnumerateValueKey") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+            arg32(r, sp, 5),
+        });
+    }
+    if (std::strcmp(name, "NtQueryKey") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+        });
+    }
+    if (std::strcmp(name, "NtDeleteKey") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0))});
+    }
+
+    // -- Sync & Wait --
+    if (std::strcmp(name, "NtCreateEvent") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {
+            reinterpret_cast<u64>(h64),
+            arg32(r, sp, 1),
+            widen_oa(arg32(r, sp, 2)),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtOpenEvent") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {
+            reinterpret_cast<u64>(h64),
+            arg32(r, sp, 1),
+            widen_oa(arg32(r, sp, 2)),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtSetEvent") == 0 || std::strcmp(name, "NtResetEvent") == 0 || std::strcmp(name, "NtClearEvent") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1)});
+    }
+    if (std::strcmp(name, "NtWaitForSingleObject") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), arg32(r, sp, 2)});
+    }
+    if (std::strcmp(name, "NtWaitForMultipleObjects") == 0) {
+        const u32 count = arg32(r, sp, 0);
+        const u32 arr32 = arg32(r, sp, 1);
+        if (count == 0 || count > 64 || !is_valid_mem32(arr32, count * 4)) return st::INVALID_PARAMETER;
+        auto* arr64 = scratch.alloc<u64>(count);
+        if (!arr64) return st::NO_MEMORY;
+        for (u32 i = 0; i < count; ++i) arr64[i] = expand_handle(read_u32(arr32 + i * 4));
+        return call_nt64(name, {
+            count,
+            reinterpret_cast<u64>(arr64),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+        });
+    }
+    if (std::strcmp(name, "NtCreateMutant") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {
+            reinterpret_cast<u64>(h64),
+            arg32(r, sp, 1),
+            widen_oa(arg32(r, sp, 2)),
+            arg32(r, sp, 3),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtReleaseMutant") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1)});
+    }
+    if (std::strcmp(name, "NtCreateSemaphore") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {
+            reinterpret_cast<u64>(h64),
+            arg32(r, sp, 1),
+            widen_oa(arg32(r, sp, 2)),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtReleaseSemaphore") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), arg32(r, sp, 2)});
+    }
+
+    // -- Object Manager & Security --
+    if (std::strcmp(name, "NtOpenDirectoryObject") == 0 || std::strcmp(name, "NtCreateDirectoryObject") == 0 ||
+        std::strcmp(name, "NtOpenSymbolicLinkObject") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {
+            reinterpret_cast<u64>(h64),
+            arg32(r, sp, 1),
+            widen_oa(arg32(r, sp, 2)),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtQuerySymbolicLinkObject") == 0) {
+        const u32 target32 = arg32(r, sp, 1);
+        const u64 target64 = widen_ustr(target32);
+        NTSTATUS s = call_nt64(name, {expand_handle(arg32(r, sp, 0)), target64, arg32(r, sp, 2)});
+        if (nt_success(s) && target64 && target32 && is_writable_mem32(target32, sizeof(UnicodeString32))) {
+            auto* u64s = reinterpret_cast<UnicodeString*>(target64);
+            UnicodeString32 u32s{u64s->Length, u64s->MaximumLength, static_cast<u32>(u64s->Buffer)};
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(target32)), &u32s, sizeof(u32s));
+        }
+        return s;
+    }
+    if (std::strcmp(name, "NtOpenProcessToken") == 0) {
+        const u32 h_ptr = arg32(r, sp, 2);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), reinterpret_cast<u64>(h64)});
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtOpenProcessTokenEx") == 0) {
+        const u32 h_ptr = arg32(r, sp, 3);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), arg32(r, sp, 2), reinterpret_cast<u64>(h64)});
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtQueryInformationToken") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+        });
+    }
+    if (std::strcmp(name, "NtDuplicateObject") == 0) {
+        const u32 h_ptr = arg32(r, sp, 3);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            expand_handle(arg32(r, sp, 1)),
+            expand_handle(arg32(r, sp, 2)),
+            reinterpret_cast<u64>(h64),
+            arg32(r, sp, 4),
+            arg32(r, sp, 5),
+            arg32(r, sp, 6),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+
+    // -- Time / Thread / Process / Misc --
+    if (std::strcmp(name, "NtQuerySystemTime") == 0) {
+        return call_nt64(name, {arg32(r, sp, 0)});
+    }
+    if (std::strcmp(name, "NtYieldExecution") == 0) {
+        return call_nt64(name, {});
+    }
+    if (std::strcmp(name, "NtSetInformationThread") == 0 || std::strcmp(name, "NtQueryInformationThread") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            std::strcmp(name, "NtQueryInformationThread") == 0 ? arg32(r, sp, 4) : 0,
+        });
+    }
+    if (std::strcmp(name, "NtSetInformationProcess") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+        });
+    }
+    if (std::strcmp(name, "NtRaiseHardError") == 0) {
+        const u32 status_code = arg32(r, sp, 0);
+        PN_INFO("[wp81] NtRaiseHardError(status=0x%08x)", status_code);
         return st::SUCCESS;
+    }
+    if (std::strcmp(name, "NtContinue") == 0) {
+        const u32 ctx32 = arg32(r, sp, 0);
+        // ARM CONTEXT: ContextFlags(0x00), R0..R12(0x04..0x34), Sp(0x38), Lr(0x3C), Pc(0x40), Cpsr(0x44)
+        if (ctx32 && is_valid_mem32(ctx32, 0x48)) {
+            const auto* p = reinterpret_cast<const u32*>(static_cast<uintptr_t>(ctx32));
+            for (int i = 0; i < 13; ++i) st.r[i] = p[1 + i];
+            st.r[13] = p[14];
+            st.r[14] = p[15];
+            st.r[15] = p[16];
+            st.cpsr = p[17];
+            return st.r[0];
+        }
+        return st::ACCESS_VIOLATION;
     }
 
     handled = false;

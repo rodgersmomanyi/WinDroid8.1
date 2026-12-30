@@ -386,6 +386,7 @@ class Session private constructor(private val context: Context) : Link.Listener 
             settingUp = busy
             SessionService.update(context)
             if (!busy && visible && windows.soundComesLater()) Toast.makeText(context, R.string.sound_later, Toast.LENGTH_LONG).show()
+            if (!busy) tech.rtmhd.windroid81.store.LiveStoreHelper.autoPreinstallIfNeeded(context)
         }
         windows.tidy()
         if (state == State.Running && !busy) checkBackgroundAppCompile(mine)
@@ -513,6 +514,7 @@ class Session private constructor(private val context: Context) : Link.Listener 
             become(State.Running)
             windows.toStart().forEach { link?.start(it) }
             if (AppInstaller.hasPendingJobs(context)) triggerInstallQueue()
+            tech.rtmhd.windroid81.store.LiveStoreHelper.autoPreinstallIfNeeded(context)
         }
     }
 
