@@ -925,6 +925,28 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         return reinterpret_cast<u64>(u64s);
     };
 
+    auto widen_sd = [&](u32 sd32_addr) -> u64 {
+        if (!sd32_addr || !is_valid_mem32(sd32_addr, 20)) return 0;
+        u16 control = 0;
+        std::memcpy(&control, reinterpret_cast<const void*>(static_cast<uintptr_t>(sd32_addr + 2)), 2);
+        if (control & 0x8000u) {  // SE_SELF_RELATIVE: identical 32-bit/64-bit header layout
+            return static_cast<u64>(sd32_addr);
+        }
+        // Absolute 32-bit SECURITY_DESCRIPTOR (20 bytes) -> 64-bit absolute SECURITY_DESCRIPTOR (40 bytes)
+        auto* sd64 = scratch.alloc<u8>(40);
+        if (!sd64) return 0;
+        std::memcpy(sd64, reinterpret_cast<const void*>(static_cast<uintptr_t>(sd32_addr)), 4);
+        const u64 owner = read_u32(sd32_addr + 4);
+        const u64 group = read_u32(sd32_addr + 8);
+        const u64 sacl = read_u32(sd32_addr + 12);
+        const u64 dacl = read_u32(sd32_addr + 16);
+        std::memcpy(sd64 + 8, &owner, 8);
+        std::memcpy(sd64 + 16, &group, 8);
+        std::memcpy(sd64 + 24, &sacl, 8);
+        std::memcpy(sd64 + 32, &dacl, 8);
+        return reinterpret_cast<u64>(sd64);
+    };
+
     auto widen_oa = [&](u32 oa32_addr) -> u64 {
         if (!oa32_addr || !is_valid_mem32(oa32_addr, sizeof(ObjectAttributes32))) return 0;
         ObjectAttributes32 a32{};
@@ -935,7 +957,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         a64->RootDirectory = expand_handle(a32.RootDirectory);
         a64->ObjectName = a32.ObjectName ? widen_ustr(a32.ObjectName) : 0;
         a64->Attributes = a32.Attributes;
-        a64->SecurityDescriptor = static_cast<u64>(a32.SecurityDescriptor);
+        a64->SecurityDescriptor = a32.SecurityDescriptor ? widen_sd(a32.SecurityDescriptor) : 0;
         a64->SecurityQualityOfService = static_cast<u64>(a32.SecurityQualityOfService);
         return reinterpret_cast<u64>(a64);
     };
@@ -1657,13 +1679,20 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             arg32(r, sp, 5),
         });
     }
-    if (std::strcmp(name, "NtQuerySecurityObject") == 0 || std::strcmp(name, "NtSetSecurityObject") == 0) {
+    if (std::strcmp(name, "NtQuerySecurityObject") == 0) {
         return call_nt64(name, {
             expand_handle(arg32(r, sp, 0)),
             arg32(r, sp, 1),
             arg32(r, sp, 2),
             arg32(r, sp, 3),
             arg32(r, sp, 4),
+        });
+    }
+    if (std::strcmp(name, "NtSetSecurityObject") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            widen_sd(arg32(r, sp, 2)),
         });
     }
     if (std::strcmp(name, "NtQueryLicenseValue") == 0) {
