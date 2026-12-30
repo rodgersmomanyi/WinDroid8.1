@@ -25,6 +25,8 @@ namespace pn::win32k {
 // before the zygote starts and while there is one thread. In the session host this does not
 // return. socket: serve programs that connect to this abstract socket (see host.cpp).
 void session_init(int screen_w, int screen_h, const std::string& socket, const std::vector<std::string>& kernel_args);
+// Standalone single-process session init for WP8.1 ARM32 bring-up (no host fork or W10M services).
+void session_init_local();
 // Descriptors of the session that a child kernel keeps (fixed numbers).
 constexpr int kSessionFd = 180, kLivenessFd = 181, kFrameFd = 182, kSoundFd = 183, kZygoteFd = 184, kTimeFd = 185,
               kCameraFd = 186, kSessionFdEnd = 187;

@@ -175,12 +175,16 @@ class KernelConsoleActivity : Activity() {
     private fun driveDir(): File = File(filesDir, "windows/c").apply { mkdirs() }
     private fun binPath(name: String): String = File(applicationInfo.nativeLibraryDir, name).absolutePath
 
+    private fun childIgnoreCase(dir: File, name: String): File? =
+        dir.listFiles()?.firstOrNull { it.name.equals(name, ignoreCase = true) }
+
     private fun detectDriveSummary(): String {
-        val ntdll = File(driveDir(), "Windows/System32/ntdll.dll")
-        val smss = File(driveDir(), "Windows/System32/smss.exe")
+        val sys32 = childIgnoreCase(driveDir(), "Windows")?.let { childIgnoreCase(it, "System32") }
+        val ntdll = sys32?.let { childIgnoreCase(it, "ntdll.dll") }
+        val smss = sys32?.let { childIgnoreCase(it, "smss.exe") }
         return when {
-            ntdll.isFile && smss.isFile -> "MainOS present · ntdll.dll & smss.exe found"
-            ntdll.isFile -> "MainOS partial · ntdll.dll found"
+            ntdll != null && smss != null -> "MainOS present · ${ntdll.name} & ${smss.name} found"
+            ntdll != null -> "MainOS partial · ${ntdll.name} found"
             else -> "No WP8.1 MainOS extracted yet · Tap 'Import .FFU' or 'Run Self-Test'"
         }
     }

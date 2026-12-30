@@ -882,6 +882,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             st.r[14] = p[15];
             st.r[15] = p[16];
             st.cpsr = p[17];
+            st.context_replaced = true;
             return st.r[0];
         }
         return st::ACCESS_VIOLATION;

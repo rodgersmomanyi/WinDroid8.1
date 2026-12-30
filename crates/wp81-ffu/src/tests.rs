@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::ffu::{FfuDisk, IMAGE_SIGNATURE, SECURITY_SIGNATURE};
 use crate::gpt::{parse_gpt, SliceReader, GPT_SIGNATURE, SECTOR_SIZE};
-use crate::ntfs::{decode_data_runs, NtfsVolume};
+use crate::ntfs::{apply_usa_fixup, decode_data_runs, NtfsVolume};
 
 fn put_u16(buf: &mut [u8], off: usize, v: u16) {
     buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
@@ -234,4 +234,27 @@ fn test_ffu_gpt_ntfs_roundtrip() {
     let got = fs::read(out_dir.join("hello.txt")).expect("read extracted");
     assert_eq!(got, payload);
     let _ = fs::remove_dir_all(&out_dir);
+}
+
+#[test]
+fn test_usa_fixup_indx_block() {
+    let mut indx = vec![0u8; 4096];
+    indx[0..4].copy_from_slice(b"INDX");
+    put_u16(&mut indx, 4, 40); // USA offset
+    put_u16(&mut indx, 6, 9);  // 1 USN + 8 sectors (4096 / 512)
+    put_u16(&mut indx, 40, 0x1234); // USN
+    // Sector 1 end (offset 510..512) has USN, original bytes are b"Pr" ('o' = 0x006F)
+    put_u16(&mut indx, 510, 0x1234);
+    put_u16(&mut indx, 42, 0x006F);
+    // Sector 2 end (offset 1022..1024) has USN, original bytes are 0x0074 ('t')
+    put_u16(&mut indx, 1022, 0x1234);
+    put_u16(&mut indx, 44, 0x0074);
+    for s in 3..=8 {
+        put_u16(&mut indx, s * 512 - 2, 0x1234);
+        put_u16(&mut indx, 40 + s * 2, 0x0041 + s as u16);
+    }
+    apply_usa_fixup(&mut indx, 512).expect("INDX USA fixup");
+    assert_eq!(u16::from_le_bytes([indx[510], indx[511]]), 0x006F);
+    assert_eq!(u16::from_le_bytes([indx[1022], indx[1023]]), 0x0074);
+    assert_eq!(u16::from_le_bytes([indx[4094], indx[4095]]), 0x0049);
 }

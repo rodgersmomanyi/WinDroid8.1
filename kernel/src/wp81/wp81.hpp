@@ -185,6 +185,7 @@ struct RootInfo {
 };
 
 RootInfo detect_root(const std::string& root_dir);
+std::string find_sys32_file_icase(const std::string& root_dir, const char* filename);
 
 // ---- Thumb-2 ARMNT syscall scanner & dispatcher (syscall32.cpp) -------------------------------
 
@@ -204,6 +205,7 @@ struct Arm32State {
     u32 peb32 = 0;
     u32 teb32 = 0;
     u32 lr_at_syscall = 0;
+    bool context_replaced = false;
     bool terminated = false;
     u32 exit_status = 0;
     u64 syscalls = 0;

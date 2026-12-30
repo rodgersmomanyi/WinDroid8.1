@@ -300,8 +300,15 @@ int run_arm32_loop(Arm32State& st, u64 max_syscalls) {
             if (mem.svc_imm == 1 || mem.udf_syscall) {
                 const u32 ssn = st.r[12];
                 const u32 result = dispatch_syscall32(ssn, st.r, st.r[13], st);
-                st.r[0] = result;
-                cpu.Regs()[0] = result;
+                if (st.context_replaced) {
+                    st.context_replaced = false;
+                    for (int i = 0; i < 15; ++i) cpu.Regs()[i] = st.r[i];
+                    cpu.Regs()[15] = st.r[15] & ~1u;
+                    cpu.SetCpsr((st.cpsr & 0xFE0FFC20u) | ((st.r[15] & 1u) ? 0x30u : 0x10u));
+                } else {
+                    st.r[0] = result;
+                    cpu.Regs()[0] = result;
+                }
                 if (max_syscalls > 0 && st.syscalls >= max_syscalls) {
                     PN_INFO("[wp81] reached max_syscalls=%llu", static_cast<unsigned long long>(max_syscalls));
                     return 2;

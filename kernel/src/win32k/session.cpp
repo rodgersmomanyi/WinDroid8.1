@@ -428,6 +428,26 @@ void session_init(int w, int h, const std::string& socket, const std::vector<std
     host_main(pfd[0], pfd[1], w, h, socket, kernel_args);
 }
 
+void session_init_local() {
+    if (fcntl(kSessionFd, F_GETFD) >= 0) {
+        map_session();
+        if (root()->magic == kMagic) return log_share(&root()->log);
+    }
+    int fd = static_cast<int>(syscall(SYS_memfd_create, "pocketnt-wp81-session", 0));
+    if (fd < 0 || ftruncate(fd, static_cast<off_t>(kSessionSize)) != 0) fatal("memfd: %s", strerror(errno));
+    keep_as(fd, kSessionFd);
+    fd = static_cast<int>(syscall(SYS_memfd_create, "pocketnt-wp81-time", 0));
+    if (fd < 0 || ftruncate(fd, kPage) != 0) fatal("memfd: %s", strerror(errno));
+    keep_as(fd, kTimeFd);
+    map_session();
+    Root* r = new (root()) Root();
+    r->bump = align_up(kSessionBase + sizeof(Root), kPage);
+    getentropy(&r->id, sizeof r->id);
+    r->magic = kMagic;
+    log_share(&r->log);
+    setenv("POCKETNT_SESSION", "1", 1);
+}
+
 void session_register() {
     u64 base = kSessionBase;
     log_share(nullptr);

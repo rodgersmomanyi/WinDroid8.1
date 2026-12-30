@@ -109,11 +109,11 @@ pub fn decode_data_runs(data: &[u8]) -> Vec<DataRun> {
     runs
 }
 
-fn apply_usa_fixup(record: &mut [u8], bytes_per_sector: u32) -> io::Result<()> {
-    if record.len() < 48 || &record[0..4] != b"FILE" {
+pub(crate) fn apply_usa_fixup(record: &mut [u8], bytes_per_sector: u32) -> io::Result<()> {
+    if record.len() < 48 || (&record[0..4] != b"FILE" && &record[0..4] != b"INDX") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "invalid MFT record signature",
+            "invalid NTFS record signature (expected FILE or INDX)",
         ));
     }
     let usa_off = u16_le(record, 4) as usize;
@@ -511,6 +511,9 @@ impl<R: Read + Seek> NtfsVolume<R> {
         }
         let entries = self.list_dir(dir_ref)?;
         for e in entries {
+            if e.name.starts_with('$') || e.mft_ref < 16 {
+                continue;
+            }
             let rel = rel_dir.join(&e.name);
             let Some(dst) = safe_relative_join(out_root, &rel) else {
                 continue;

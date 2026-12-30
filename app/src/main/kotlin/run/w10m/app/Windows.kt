@@ -161,7 +161,17 @@ class Windows(private val context: Context) {
     fun isImageInstalled(): Boolean = File(files, ".w10m-image").isFile
 
     /** Whether the currently unpacked drive is a native Windows Phone 8.1 ARM32 (NT 6.3) MainOS image. */
-    fun isWp81Drive(): Boolean = wp81Marker.isFile || detectPeMachine(File(drive, "Windows/System32/ntdll.dll")) == 0x01C4
+    fun isWp81Drive(): Boolean {
+        if (wp81Marker.isFile) return true
+        val ntdll = childIgnoreCase(drive, "Windows")
+            ?.let { childIgnoreCase(it, "System32") }
+            ?.let { childIgnoreCase(it, "ntdll.dll") }
+            ?: return false
+        return detectPeMachine(ntdll) == 0x01C4
+    }
+
+    private fun childIgnoreCase(dir: File, name: String): File? =
+        dir.listFiles()?.firstOrNull { it.name.equals(name, ignoreCase = true) }
 
     private fun detectPeMachine(peFile: File): Int {
         if (!peFile.isFile || peFile.length() < 0x100) return 0

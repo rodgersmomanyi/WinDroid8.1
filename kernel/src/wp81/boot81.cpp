@@ -28,6 +28,7 @@
 #include "../thread.hpp"
 #include "../timezone.hpp"
 #include "../vm.hpp"
+#include "../win32k/session.hpp"
 
 namespace pn::wp81 {
 
@@ -308,12 +309,9 @@ private:
 };
 
 void init_pocketnt_for_wp81(const std::string& root_dir) {
-    fs_init(root_dir, false);
-    registry_init(root_dir);
-    ensure_namespace();
-    wnf_init();
-    power_init();
-    timezone_init();
+    win32k::session_init_local();
+    AddressSpace::get().init();
+    win32k::session_register();
     auto& proc = process();
     proc.pid = static_cast<u64>(getpid()) * 8;
     if (!t_self) {
@@ -323,6 +321,12 @@ void init_pocketnt_for_wp81(const std::string& root_dir) {
         handles().insert(th, 0x1FFFFFu);
         register_thread(th);
     }
+    fs_init(root_dir, false);
+    registry_init(root_dir);
+    ensure_namespace();
+    wnf_init();
+    power_init();
+    timezone_init();
 }
 
 }  // namespace
@@ -442,7 +446,6 @@ int run_selftest() {
 
 int probe_pe(const std::string& root_dir, const std::string& pe_path, const std::vector<std::string>& args) {
     set_active(true);
-    AddressSpace::get().init();
     init_pocketnt_for_wp81(root_dir);
     RootInfo info = detect_root(root_dir);
     const u32 build = info.build ? info.build : kDefaultBuild;
@@ -494,17 +497,23 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
 
 [[noreturn]] void boot_wp81(const std::string& root_dir, const BootSpec& /*spec*/, const std::string& session_socket) {
     set_active(true);
-    AddressSpace::get().init();
 
     BootDisplay fb;
     const bool has_fb = fb.start(session_socket, 1440, 2560);
     std::vector<std::string> log_lines;
     auto push_line = [&](const std::string& headline, const std::string& line) {
         PN_INFO("[wp81] %s", line.c_str());
+        if (session_socket.empty()) {
+            std::fprintf(stderr, "[wp81] %s\n", line.c_str());
+            std::fflush(stderr);
+        }
         log_lines.push_back(line);
         if (log_lines.size() > 20) log_lines.erase(log_lines.begin());
         if (has_fb) fb.set_status(headline, log_lines);
     };
+
+    push_line("INIT POCKETNT SUBSYSTEMS", "INITIALIZING SESSION & ADDRESS SPACE");
+    init_pocketnt_for_wp81(root_dir);
 
     RootInfo info = detect_root(root_dir);
     push_line("NT 6.3 ARM32 NATIVE BOOT", "ROOT: " + root_dir);
@@ -519,35 +528,26 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
         _exit(10);
     }
 
-    push_line("INIT POCKETNT SUBSYSTEMS", "MOUNTING FS, REGISTRY, WNF, POWER");
-    init_pocketnt_for_wp81(root_dir);
-
     const u32 build = info.build ? info.build : kDefaultBuild;
     setup_wp81_kusd(build);
 
     int stubs = 0;
     u32 ntdll_base = 0;
+    u64 ldr_init_thunk = 0;
+    u64 rtl_user_thread_start = 0;
     if (!info.ntdll_path.empty()) {
         ImageInfo ntdll_img{};
         if (nt_success(map_pe32_armnt(info.ntdll_path, ntdll_base, ntdll_img))) {
             stubs = bind_syscalls_arm32(ntdll_base, "ntdll.dll");
-            char buf[96];
-            std::snprintf(buf, sizeof(buf), "NTDLL BASE: 0x%08X STUBS: %d", ntdll_base, stubs);
+            ldr_init_thunk = pe_export(ntdll_base, "LdrInitializeThunk");
+            rtl_user_thread_start = pe_export(ntdll_base, "RtlUserThreadStart");
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "NTDLL: 0x%08X STUBS=%d LDR=%08X", ntdll_base, stubs, static_cast<u32>(ldr_init_thunk));
             push_line("NTDLL LOADED", buf);
         }
     }
 
-    const std::string smss_candidates[] = {
-        root_dir + "/Windows/System32/smss.exe",
-        root_dir + "/windows/system32/smss.exe",
-    };
-    std::string smss_path;
-    for (const auto& c : smss_candidates) {
-        if (::access(c.c_str(), R_OK) == 0) {
-            smss_path = c;
-            break;
-        }
-    }
+    const std::string smss_path = find_sys32_file_icase(root_dir, "smss.exe");
     if (smss_path.empty()) {
         push_line("SMSS.EXE MISSING", "CHECK MAINOS WINDOWS/SYSTEM32");
         if (has_fb) fb.wait_until_shutdown();
@@ -578,17 +578,38 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
         _exit(13);
     }
 
-    char start_buf[96];
-    std::snprintf(start_buf, sizeof(start_buf), "SMSS: 0x%08X PEB32: 0x%08X", smss_base, peb32);
-    push_line("RUNNING SMSS.EXE (ARM32)", start_buf);
-
     Arm32State st{};
-    st.r[0] = peb32;
-    st.r[13] = stack_top;
-    st.r[15] = (smss_base + smss_img.entry_rva) | 1u;
     st.tpidrurw = teb32;
     st.peb32 = peb32;
     st.teb32 = teb32;
+
+    if (ldr_init_thunk && rtl_user_thread_start) {
+        const u32 ctx_addr = (stack_top - 0x200u) & ~7u;
+        auto* ctx = reinterpret_cast<u32*>(static_cast<uintptr_t>(ctx_addr));
+        std::memset(ctx, 0, 0x1A0u);
+        ctx[0] = 0x00200007u;                                          // CONTEXT_ARM | CONTROL | INTEGER | FLOATING_POINT
+        ctx[1] = (smss_base + smss_img.entry_rva) | 1u;                // R0 = smss entry
+        ctx[2] = peb32;                                                // R1 = PEB32
+        ctx[14] = stack_top;                                           // Sp
+        ctx[16] = static_cast<u32>(rtl_user_thread_start) | 1u;        // Pc = RtlUserThreadStart
+        ctx[17] = 0x30u;                                               // Cpsr = USR | Thumb
+        st.r[0] = ctx_addr;
+        st.r[1] = ntdll_base;
+        st.r[2] = 0;
+        st.r[13] = ctx_addr;
+        st.r[15] = static_cast<u32>(ldr_init_thunk) | 1u;
+        char start_buf[128];
+        std::snprintf(start_buf, sizeof(start_buf), "LDR=%08X RTS=%08X SMSS=%08X",
+                      static_cast<u32>(ldr_init_thunk), static_cast<u32>(rtl_user_thread_start), smss_base);
+        push_line("RUNNING LDRINITIALIZETHUNK -> SMSS", start_buf);
+    } else {
+        st.r[0] = peb32;
+        st.r[13] = stack_top;
+        st.r[15] = (smss_base + smss_img.entry_rva) | 1u;
+        char start_buf[96];
+        std::snprintf(start_buf, sizeof(start_buf), "SMSS: 0x%08X PEB32: 0x%08X", smss_base, peb32);
+        push_line("RUNNING SMSS.EXE (ARM32)", start_buf);
+    }
 
     const int rc = run_arm32_loop(st, 50000);
     dump_syscall32_summary();

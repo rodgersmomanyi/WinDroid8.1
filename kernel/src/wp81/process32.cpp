@@ -1,7 +1,9 @@
 // WP8.1 ARM32 (NT 6.3, IMAGE_FILE_MACHINE_ARMNT) PE32 loader, relocations, KUSD, and PEB32/TEB32 setup.
 #include "wp81.hpp"
 
+#include <dirent.h>
 #include <fcntl.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -96,23 +98,35 @@ u32 write_ustring32(u32 buf_addr, u32 str_addr, const std::u16string& s) {
     return us.MaximumLength;
 }
 
-}  // namespace
-
-RootInfo detect_root(const std::string& root_dir) {
-    RootInfo info{};
-    const std::string candidates[] = {
-        root_dir + "/Windows/System32/ntdll.dll",
-        root_dir + "/windows/system32/ntdll.dll",
-        root_dir + "/Windows/system32/ntdll.dll",
-    };
-    int fd = -1;
-    for (const auto& path : candidates) {
-        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) {
-            info.ntdll_path = path;
+std::string find_child_icase(const std::string& dir, const char* name) {
+    DIR* d = ::opendir(dir.c_str());
+    if (!d) return {};
+    std::string found;
+    while (dirent* ent = ::readdir(d)) {
+        if (::strcasecmp(ent->d_name, name) == 0) {
+            found = dir + "/" + ent->d_name;
             break;
         }
     }
+    ::closedir(d);
+    return found;
+}
+
+}  // namespace
+
+std::string find_sys32_file_icase(const std::string& root_dir, const char* filename) {
+    const std::string win_dir = find_child_icase(root_dir, "Windows");
+    if (win_dir.empty()) return {};
+    const std::string sys32_dir = find_child_icase(win_dir, "System32");
+    if (sys32_dir.empty()) return {};
+    return find_child_icase(sys32_dir, filename);
+}
+
+RootInfo detect_root(const std::string& root_dir) {
+    RootInfo info{};
+    info.ntdll_path = find_sys32_file_icase(root_dir, "ntdll.dll");
+    if (info.ntdll_path.empty()) return info;
+    int fd = ::open(info.ntdll_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return info;
 
     ImageInfo img{};
@@ -262,15 +276,7 @@ u32 load_file_guest32_ro(const std::string& path) {
 }
 
 std::string find_sys32_file(const std::string& root_dir, const char* name) {
-    const std::string candidates[] = {
-        root_dir + "/Windows/System32/" + name,
-        root_dir + "/windows/system32/" + name,
-        root_dir + "/Windows/system32/" + name,
-    };
-    for (const auto& p : candidates) {
-        if (::access(p.c_str(), R_OK) == 0) return p;
-    }
-    return {};
+    return find_sys32_file_icase(root_dir, name);
 }
 
 NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
