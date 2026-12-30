@@ -35,6 +35,7 @@ class GitHubBrowserActivity : Activity() {
     private lateinit var outputBox: LinearLayout
 
     private val presets = listOf(
+        "rodgersmomanyi/WinDroid8.1",
         "WindySha/WinDroid",
         "everettjf/PocketNT",
         "basharast/ImMobile",

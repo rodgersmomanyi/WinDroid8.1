@@ -14,7 +14,7 @@ val appVersion = providers.gradleProperty("w10m.versionName").getOrElse("0.1.0-w
 val appVersionCode = providers.gradleProperty("w10m.versionCode").map(String::toInt).getOrElse(1)
 // GitHub Release hosting the matching image and app self-updates for this APK.
 val imageRepo = providers.gradleProperty("w10m.imageRepo").getOrElse("WindySha/WinDroid")
-val updateRepo = providers.gradleProperty("w10m.updateRepo").getOrElse(imageRepo)
+val updateRepo = providers.gradleProperty("w10m.updateRepo").getOrElse("rodgersmomanyi/WinDroid8.1")
 val imageTag = providers.gradleProperty("w10m.imageTag").getOrElse("v0.7.10")
 val imageAsset = providers.gradleProperty("w10m.imageAsset").getOrElse("windows.w10p")
 

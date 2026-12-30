@@ -34,7 +34,7 @@
 Push this repo to GitHub — `.github/workflows/apk.yml` builds the ARM64 kernel (`libpocketnt.so` + `libpntgpu.so`), compiles all Rust crates (including `wp81-ffu` → `libwp81ffu.so`), and uploads the signed `WinDroid8.1-*.apk` + `.sha256` as a workflow artifact automatically.
 
 ```bash
-git remote add origin https://github.com/<your-user>/WinDroid8.1.git
+git remote add origin https://github.com/rodgersmomanyi/WinDroid8.1.git
 git push -u origin main
 ```
 
