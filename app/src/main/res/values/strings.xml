@@ -321,4 +321,14 @@
     <string name="installer_unknown_package">Unsupported file type. Choose an .appx, .appxbundle, .msix, .msixbundle, .xap, .cer, or .zip file.</string>
     <string name="installer_dep_badge">Dependency</string>
     <string name="installer_cert_badge">Certificate</string>
+
+    <!-- App Launcher Shortcuts (must be @string refs in shortcuts.xml) -->
+    <string name="shortcut_chromium_short">Chromium</string>
+    <string name="shortcut_chromium_long">Chromium Mobile (Lite Mode)</string>
+    <string name="shortcut_games_short">Games Hub</string>
+    <string name="shortcut_games_long">WP8.1 Games Hub</string>
+    <string name="shortcut_kernel_short">WP8.1 Kernel</string>
+    <string name="shortcut_kernel_long">WP8.1 ARM32 Kernel Console</string>
+    <string name="shortcut_settings_short">Settings</string>
+    <string name="shortcut_settings_long">WinDroid8.1 Settings</string>
 </resources>

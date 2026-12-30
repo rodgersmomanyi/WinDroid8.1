@@ -149,11 +149,12 @@ class CalculatorActivity : Activity() {
     }
 
     // Minimal recursive-descent arithmetic parser (+ - * / parentheses).
-    private fun eval(input: String): Double {
-        val s = input.replace(" ", "")
-        if (s.isEmpty()) return 0.0
-        var pos = 0
-        fun parseExpr(): Double {
+    private class ExprParser(private val s: String) {
+        private var pos = 0
+
+        fun parse(): Double = parseExpr()
+
+        private fun parseExpr(): Double {
             var x = parseTerm()
             while (pos < s.length) {
                 when (s[pos]) {
@@ -164,7 +165,8 @@ class CalculatorActivity : Activity() {
             }
             return x
         }
-        fun parseTerm(): Double {
+
+        private fun parseTerm(): Double {
             var x = parseFactor()
             while (pos < s.length) {
                 when (s[pos]) {
@@ -175,7 +177,8 @@ class CalculatorActivity : Activity() {
             }
             return x
         }
-        fun parseFactor(): Double {
+
+        private fun parseFactor(): Double {
             if (pos < s.length && s[pos] == '-') { pos++; return -parseFactor() }
             if (pos < s.length && s[pos] == '(') {
                 pos++
@@ -187,6 +190,11 @@ class CalculatorActivity : Activity() {
             while (pos < s.length && (s[pos].isDigit() || s[pos] == '.')) pos++
             return s.substring(start, pos).toDoubleOrNull() ?: 0.0
         }
-        return runCatching { parseExpr() }.getOrDefault(0.0)
+    }
+
+    private fun eval(input: String): Double {
+        val s = input.replace(" ", "")
+        if (s.isEmpty()) return 0.0
+        return runCatching { ExprParser(s).parse() }.getOrDefault(0.0)
     }
 }

@@ -523,7 +523,8 @@ class MetroHomeActivity : Activity() {
             grid.addView(cell, GridLayout.LayoutParams().apply {
                 width = sz
                 height = sz
-                setMargins(Wp81Theme.dp(this, 4), Wp81Theme.dp(this, 4), Wp81Theme.dp(this, 4), Wp81Theme.dp(this, 4))
+                val m = Wp81Theme.dp(this@MetroHomeActivity, 4)
+                setMargins(m, m, m, m)
             })
         }
         letterOverlay.addView(grid, FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER))

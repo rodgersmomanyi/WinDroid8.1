@@ -4,8 +4,8 @@
         android:shortcutId="browser"
         android:enabled="true"
         android:icon="@drawable/ic_shortcut_settings"
-        android:shortcutShortLabel="Chromium"
-        android:shortcutLongLabel="Chromium Mobile (Lite Mode)">
+        android:shortcutShortLabel="@string/shortcut_chromium_short"
+        android:shortcutLongLabel="@string/shortcut_chromium_long">
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="tech.rtmhd.windroid81"
@@ -15,8 +15,8 @@
         android:shortcutId="games"
         android:enabled="true"
         android:icon="@drawable/ic_shortcut_settings"
-        android:shortcutShortLabel="Games Hub"
-        android:shortcutLongLabel="WP8.1 Games Hub">
+        android:shortcutShortLabel="@string/shortcut_games_short"
+        android:shortcutLongLabel="@string/shortcut_games_long">
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="tech.rtmhd.windroid81"
@@ -26,8 +26,8 @@
         android:shortcutId="kernel"
         android:enabled="true"
         android:icon="@drawable/ic_shortcut_settings"
-        android:shortcutShortLabel="WP8.1 Kernel"
-        android:shortcutLongLabel="WP8.1 ARM32 Kernel Console">
+        android:shortcutShortLabel="@string/shortcut_kernel_short"
+        android:shortcutLongLabel="@string/shortcut_kernel_long">
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="tech.rtmhd.windroid81"
@@ -37,8 +37,8 @@
         android:shortcutId="settings"
         android:enabled="true"
         android:icon="@drawable/ic_shortcut_settings"
-        android:shortcutShortLabel="Settings"
-        android:shortcutLongLabel="WinDroid8.1 Settings">
+        android:shortcutShortLabel="@string/shortcut_settings_short"
+        android:shortcutLongLabel="@string/shortcut_settings_long">
         <intent
             android:action="android.intent.action.VIEW"
             android:targetPackage="tech.rtmhd.windroid81"

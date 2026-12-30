@@ -301,8 +301,8 @@ class MetroBrowserActivity : Activity() {
         webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 if (view === activeTab()?.webView) {
-                    progress.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
-                    progress.progress = newProgress
+                    this@MetroBrowserActivity.progress.visibility = if (newProgress in 1..99) View.VISIBLE else View.GONE
+                    this@MetroBrowserActivity.progress.progress = newProgress
                 }
             }
 
