@@ -10,6 +10,7 @@
 
 #include <atomic>
 #include <cctype>
+#include <csignal>
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
@@ -17,11 +18,14 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <ucontext.h>
 #include <vector>
 
 #include "../fs.hpp"
+#include "../ke.hpp"
 #include "../log.hpp"
 #include "../nt/power.hpp"
+#include "../nt/token.hpp"
 #include "../object.hpp"
 #include "../registry.hpp"
 #include "../syscall.hpp"
@@ -308,12 +312,43 @@ private:
     std::thread thread_;
 };
 
+void wp81_crash_handler(int sig, siginfo_t* si, void* uctx) {
+    auto* uc = static_cast<ucontext_t*>(uctx);
+    const unsigned long long addr = si ? reinterpret_cast<unsigned long long>(si->si_addr) : 0ull;
+    const unsigned long long pc = uc ? static_cast<unsigned long long>(uc->uc_mcontext.pc) : 0ull;
+    const unsigned long long lr = uc ? static_cast<unsigned long long>(uc->uc_mcontext.regs[30]) : 0ull;
+    const unsigned long long sp = uc ? static_cast<unsigned long long>(uc->uc_mcontext.sp) : 0ull;
+    const u32 ssn = last_ssn();
+    char buf[256];
+    const int n = std::snprintf(
+        buf, sizeof(buf),
+        "\n[wp81-CRASH] sig=%d si_addr=0x%llx host_pc=0x%llx host_lr=0x%llx host_sp=0x%llx guest_pc=0x%08x last_ssn=0x%08x (%s)\n",
+        sig, addr, pc, lr, sp, last_guest_pc(), ssn, ssn < 0x4000 ? syscall32_name(ssn) : "none");
+    if (n > 0) (void)::write(2, buf, static_cast<size_t>(n));
+    _exit(128 + sig);
+}
+
+void install_crash_handler() {
+    struct sigaction sa{};
+    sa.sa_sigaction = wp81_crash_handler;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER;
+    sigemptyset(&sa.sa_mask);
+    sigaction(SIGSEGV, &sa, nullptr);
+    sigaction(SIGBUS, &sa, nullptr);
+    sigaction(SIGILL, &sa, nullptr);
+}
+
 void init_pocketnt_for_wp81(const std::string& root_dir) {
     win32k::session_init_local();
     AddressSpace::get().init();
     win32k::session_register();
+    set_process_token(system_token_state());
     auto& proc = process();
     proc.pid = static_cast<u64>(getpid()) * 8;
+    {
+        ke::Guard g;
+        ke::attach(0);
+    }
     if (!t_self) {
         auto th = std::make_shared<Thread>();
         th->tid = static_cast<u64>(gettid()) * 8 + 4;
@@ -446,6 +481,7 @@ int run_selftest() {
 
 int probe_pe(const std::string& root_dir, const std::string& pe_path, const std::vector<std::string>& args) {
     set_active(true);
+    install_crash_handler();
     init_pocketnt_for_wp81(root_dir);
     RootInfo info = detect_root(root_dir);
     const u32 build = info.build ? info.build : kDefaultBuild;
@@ -480,6 +516,11 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
         PN_INFO("[wp81] failed to initialize PEB32/TEB32: 0x%08x", s);
         return 1;
     }
+    process().peb = peb32;
+    process().peb32 = peb32;
+    process().image_base = exe_base;
+    if (t_self) t_self->teb = teb32;
+    ke::start();
 
     Arm32State st{};
     st.r[0] = peb32;
@@ -497,6 +538,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
 
 [[noreturn]] void boot_wp81(const std::string& root_dir, const BootSpec& /*spec*/, const std::string& session_socket) {
     set_active(true);
+    install_crash_handler();
 
     BootDisplay fb;
     const bool has_fb = fb.start(session_socket, 1440, 2560);
@@ -577,6 +619,11 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
         if (has_fb) fb.wait_until_shutdown();
         _exit(13);
     }
+    process().peb = peb32;
+    process().peb32 = peb32;
+    process().image_base = smss_base;
+    if (t_self) t_self->teb = teb32;
+    ke::start();
 
     Arm32State st{};
     st.tpidrurw = teb32;

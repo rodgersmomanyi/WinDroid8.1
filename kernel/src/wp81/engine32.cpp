@@ -281,10 +281,12 @@ int run_arm32_loop(Arm32State& st, u64 max_syscalls) {
     while (!st.terminated && !mem.faulted) {
         mem.svc_pending = false;
         mem.udf_syscall = false;
+        set_last_guest_pc(cpu.Regs()[15]);
         HaltReason hr = cpu.Run();
         cpu.ClearHalt(hr);
 
         for (int i = 0; i < 16; ++i) st.r[i] = cpu.Regs()[i];
+        set_last_guest_pc(st.r[15]);
         st.cpsr = cpu.Cpsr();
         st.fpscr = cpu.Fpscr();
         st.tpidrurw = cp15->tpidrurw;

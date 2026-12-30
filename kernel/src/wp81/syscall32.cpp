@@ -28,6 +28,8 @@ namespace {
 
 std::atomic<bool> g_active{false};
 std::atomic<u64> g_total_syscalls{0};
+std::atomic<u32> g_last_guest_pc{0};
+std::atomic<u32> g_last_ssn{0xFFFFFFFFu};
 
 struct Slot32 {
     const char* name = nullptr;
@@ -896,6 +898,10 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
 
 bool active() { return g_active.load(std::memory_order_relaxed); }
 void set_active(bool on) { g_active.store(on, std::memory_order_relaxed); }
+u32 last_guest_pc() { return g_last_guest_pc.load(std::memory_order_relaxed); }
+u32 last_ssn() { return g_last_ssn.load(std::memory_order_relaxed); }
+void set_last_guest_pc(u32 pc) { g_last_guest_pc.store(pc, std::memory_order_relaxed); }
+void set_last_ssn(u32 ssn) { g_last_ssn.store(ssn, std::memory_order_relaxed); }
 
 void bind_manual_syscall32(u32 ssn, const char* name) {
     if (ssn >= 0x4000 || !name) return;
@@ -957,9 +963,15 @@ void dump_syscall32_summary() {
 
 u32 dispatch_syscall32(u32 ssn, u32* r, u32 sp, Arm32State& st) {
     g_total_syscalls.fetch_add(1, std::memory_order_relaxed);
+    set_last_ssn(ssn);
+    set_last_guest_pc(st.r[15]);
     ++st.syscalls;
     if (ssn >= 0x4000) {
         PN_INFO("[wp81-missing] ssn=0x%04x name=out-of-range lr=0x%08x", ssn, st.lr_at_syscall);
+        if (g_verbose >= 1) {
+            std::fprintf(stderr, "[wp81-missing] ssn=0x%04x name=out-of-range lr=0x%08x\n", ssn, st.lr_at_syscall);
+            std::fflush(stderr);
+        }
         return st::INVALID_SYSTEM_SERVICE;
     }
     Slot32& slot = g_table[ssn];
@@ -969,12 +981,24 @@ u32 dispatch_syscall32(u32 ssn, u32* r, u32 sp, Arm32State& st) {
     if (slot.name) {
         bool handled = false;
         NTSTATUS s = handle_known_wp81(slot.name, r, sp, st, handled);
-        if (handled) return s;
+        if (handled) {
+            if (g_verbose >= 1 && st.syscalls <= 200) {
+                std::fprintf(stderr, "[wp81-sys #%llu] ssn=0x%04x %s(r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x\n",
+                             static_cast<unsigned long long>(st.syscalls), ssn, name, r[0], r[1], r[2], r[3], s);
+                std::fflush(stderr);
+            }
+            return s;
+        }
     }
 
     if (!slot.missing_logged.exchange(true)) {
         PN_INFO("[wp81-missing] ssn=0x%04x name=%s lr=0x%08x r0=%08x r1=%08x r2=%08x r3=%08x",
                 ssn, name, st.lr_at_syscall, r[0], r[1], r[2], r[3]);
+        if (g_verbose >= 1) {
+            std::fprintf(stderr, "[wp81-missing] ssn=0x%04x name=%s lr=0x%08x r0=%08x r1=%08x r2=%08x r3=%08x\n",
+                         ssn, name, st.lr_at_syscall, r[0], r[1], r[2], r[3]);
+            std::fflush(stderr);
+        }
     }
     return st::NOT_IMPLEMENTED;
 }

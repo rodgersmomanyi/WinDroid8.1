@@ -217,6 +217,11 @@ struct Arm32State {
 
 u32 dispatch_syscall32(u32 ssn, u32* r, u32 sp, Arm32State& st);
 
+u32 last_guest_pc();
+u32 last_ssn();
+void set_last_guest_pc(u32 pc);
+void set_last_ssn(u32 ssn);
+
 // ---- Pure-ARM32 Dynarmic engine (engine32.cpp) ------------------------------------------------
 
 // Executes Thumb-2/ARM32 code starting at st.r[15] until termination or unrecoverable fault.
