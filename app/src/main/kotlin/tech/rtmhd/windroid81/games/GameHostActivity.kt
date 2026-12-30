@@ -99,6 +99,7 @@ class GameHostActivity : Activity() {
         }
         root.addView(pad, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
+        Wp81Theme.applyInsets(root)
         setContentView(root)
     }
 

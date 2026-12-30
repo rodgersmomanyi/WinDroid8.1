@@ -164,6 +164,7 @@ class Wp81SettingsActivity : Activity() {
             setBackgroundColor(bg)
             addView(col)
         }
+        Wp81Theme.applyInsets(scroll)
         setContentView(scroll)
     }
 }

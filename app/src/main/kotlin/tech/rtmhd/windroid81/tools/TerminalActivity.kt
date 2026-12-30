@@ -91,6 +91,7 @@ class TerminalActivity : Activity() {
         inputRow.addView(input, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
         inputRow.addView(runBtn)
         root.addView(inputRow)
+        Wp81Theme.applyInsets(root, 10, 8, 10, 8)
         setContentView(root)
 
         println("WinDroid8.1 Command Prompt [NT 6.3 / ARM32 Bring-Up]")

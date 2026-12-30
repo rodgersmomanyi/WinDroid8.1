@@ -92,6 +92,7 @@ class GamesHubActivity : Activity() {
             topMargin = Wp81Theme.dp(this@GamesHubActivity, 8)
         })
 
+        Wp81Theme.applyInsets(root, 14, 10, 14, 10)
         setContentView(root)
     }
 

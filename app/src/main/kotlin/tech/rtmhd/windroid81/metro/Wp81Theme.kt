@@ -5,6 +5,8 @@ import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.Typeface
 import android.util.TypedValue
+import android.view.View
+import android.view.WindowInsets
 
 /**
  * Authentic Windows Phone 8.1 Metro theme manager with all 20 classic accent colors,
@@ -136,5 +138,22 @@ object Wp81Theme {
         val g = (Color.green(color) + (255 - Color.green(color)) * factor).toInt().coerceIn(0, 255)
         val b = (Color.blue(color) + (255 - Color.blue(color)) * factor).toInt().coerceIn(0, 255)
         return Color.argb(Color.alpha(color), r, g, b)
+    }
+
+    /** Applies Android 15–17 edge-to-edge system bar, cutout, and IME insets as padding to a root view. */
+    fun applyInsets(view: View, extraLeftDp: Int = 0, extraTopDp: Int = 0, extraRightDp: Int = 0, extraBottomDp: Int = 0) {
+        val ctx = view.context
+        val exL = dp(ctx, extraLeftDp)
+        val exT = dp(ctx, extraTopDp)
+        val exR = dp(ctx, extraRightDp)
+        val exB = dp(ctx, extraBottomDp)
+        view.setOnApplyWindowInsetsListener { v, insets ->
+            val bars = insets.getInsets(
+                WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime(),
+            )
+            v.setPadding(bars.left + exL, bars.top + exT, bars.right + exR, bars.bottom + exB)
+            insets
+        }
+        view.requestApplyInsets()
     }
 }

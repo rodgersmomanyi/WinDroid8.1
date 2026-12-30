@@ -153,6 +153,7 @@ class KernelConsoleActivity : Activity() {
             topMargin = Wp81Theme.dp(this@KernelConsoleActivity, 6)
         })
 
+        Wp81Theme.applyInsets(root, 14, 10, 14, 10)
         setContentView(root)
     }
 

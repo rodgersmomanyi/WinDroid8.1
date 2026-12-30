@@ -112,6 +112,7 @@ class CalculatorActivity : Activity() {
             })
         }
         root.addView(grid)
+        Wp81Theme.applyInsets(root, 12, 10, 12, 10)
         setContentView(root)
     }
 

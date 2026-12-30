@@ -190,6 +190,7 @@ class MetroHomeActivity : Activity() {
         }
         root.addView(letterOverlay, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
+        Wp81Theme.applyInsets(root)
         setContentView(root)
         refreshLiveTiles()
         liveTiles.forEachIndexed { idx, tile -> tile.scheduleFlip(2400L + idx * 900L) }
@@ -253,105 +254,106 @@ class MetroHomeActivity : Activity() {
 
         val grid = GridLayout(this).apply {
             columnCount = 6
+            rowCount = 12
             useDefaultMargins = false
         }
 
-        fun addTile(tile: LiveTileView) {
+        fun addTile(tile: LiveTileView, row: Int, col: Int) {
             liveTiles += tile
             val w = unit * tile.spanCols + gap * (tile.spanCols - 1)
             val h = unit * tile.spanRows + gap * (tile.spanRows - 1)
             val lp = GridLayout.LayoutParams().apply {
                 width = w
                 height = h
-                columnSpec = GridLayout.spec(GridLayout.UNDEFINED, tile.spanCols)
-                rowSpec = GridLayout.spec(GridLayout.UNDEFINED, tile.spanRows)
-                setMargins(0, 0, gap, gap)
+                columnSpec = GridLayout.spec(col, tile.spanCols)
+                rowSpec = GridLayout.spec(row, tile.spanRows)
+                setMargins(0, 0, if (col + tile.spanCols >= 6) 0 else gap, gap)
             }
             grid.addView(tile, lp)
         }
 
-        // Row 1-2: Wide WP8.1 Kernel Boot + Medium Live Clock
+        // Row 0-1: Wide WP8.1 Kernel Boot + Medium Live Clock
         tileKernel = LiveTileView(
             this, "WP8.1 Kernel", "⌘", 0xFFA20025.toInt(), 4, 2,
             backTitle = "NT 6.3 ARM32 Bring-Up", backBody = "Import Lumia .ffu · Run self-test · Boot",
-        ) { startActivity(Intent(this, KernelConsoleActivity::class.java)) }.also(::addTile)
+        ) { startActivity(Intent(this, KernelConsoleActivity::class.java)) }.also { addTile(it, 0, 0) }
 
         tileClock = LiveTileView(
             this, "Clock", "◷", accent, 2, 2,
             backTitle = "Windows Phone 8.1", backBody = "Ready",
-        ) { startActivity(Intent(this, Wp81SettingsActivity::class.java)) }.also(::addTile)
+        ) { startActivity(Intent(this, Wp81SettingsActivity::class.java)) }.also { addTile(it, 0, 4) }
 
-        // Row 3-4: Wide Chromium Mobile + Medium Games Hub
+        // Row 2-3: Wide Chromium Mobile + Medium Games Hub
         tileBrowser = LiveTileView(
             this, "Chromium Mobile", "🌐", 0xFF1BA1E2.toInt(), 4, 2,
             backTitle = "Chromium + Lite Mode", backBody = "Incognito · Dark Mode · Data saver",
-        ) { startActivity(Intent(this, MetroBrowserActivity::class.java)) }.also(::addTile)
+        ) { startActivity(Intent(this, MetroBrowserActivity::class.java)) }.also { addTile(it, 2, 0) }
 
         tileGames = LiveTileView(
             this, "Games Hub", "🎮", 0xFF008A00.toInt(), 2, 2,
             backTitle = "8 Native Games", backBody = "Snake · 2048 · Tetris · Chess",
-        ) { startActivity(Intent(this, GamesHubActivity::class.java)) }.also(::addTile)
+        ) { startActivity(Intent(this, GamesHubActivity::class.java)) }.also { addTile(it, 2, 4) }
 
-        // Row 5-6: Medium App & XAP Hub + Medium Windows Framebuffer + 4 Small quick tiles
+        // Row 4-5: Medium App & XAP Hub + Medium Windows Framebuffer + 4 Small quick tiles
         tileStore = LiveTileView(
             this, "App & XAP Hub", "⊞", accent, 2, 2,
             backTitle = "Offline Store", backBody = "Import .xap / .appx / .msix",
-        ) { startActivity(Intent(this, AppHubActivity::class.java)) }.also(::addTile)
+        ) { startActivity(Intent(this, AppHubActivity::class.java)) }.also { addTile(it, 4, 0) }
 
         addTile(LiveTileView(this, "Windows OS", "❖", Wp81Theme.darken(accent, 0.85f), 2, 2) {
             startActivity(Intent(this, MainActivity::class.java))
-        })
+        }, 4, 2)
 
         addTile(LiveTileView(this, "Files", "▤", 0xFFF0A30A.toInt(), 1, 1) {
             startActivity(Intent(this, FileManagerPlusActivity::class.java))
-        })
+        }, 4, 4)
         addTile(LiveTileView(this, "Media", "♪", 0xFFD80073.toInt(), 1, 1) {
             startActivity(Intent(this, MediaPlayerActivity::class.java))
-        })
+        }, 4, 5)
         addTile(LiveTileView(this, "Calc", "±", 0xFF647687.toInt(), 1, 1) {
             startActivity(Intent(this, CalculatorActivity::class.java))
-        })
+        }, 5, 4)
         addTile(LiveTileView(this, "Clip", "⎘", 0xFF00ABA9.toInt(), 1, 1) {
             startActivity(Intent(this, ClipboardActivity::class.java))
-        })
+        }, 5, 5)
 
-        // Row 7-8: Medium Notes+ + Medium File Manager+ + Medium Media Player+
+        // Row 6-7: Medium Notes+ + Medium File Manager+ + Medium Media Player+
         tileNotes = LiveTileView(
             this, "Notes+", "✎", 0xFF6A00FF.toInt(), 2, 2,
             backTitle = "Quick Notes", backBody = "Synced to drive C:",
-        ) { startActivity(Intent(this, NotesActivity::class.java)) }.also(::addTile)
+        ) { startActivity(Intent(this, NotesActivity::class.java)) }.also { addTile(it, 6, 0) }
 
         addTile(LiveTileView(this, "File Manager+", "▤", 0xFFFA6800.toInt(), 2, 2) {
             startActivity(Intent(this, FileManagerPlusActivity::class.java))
-        })
+        }, 6, 2)
 
         addTile(LiveTileView(this, "Media Player+", "♪", 0xFFD80073.toInt(), 2, 2) {
             startActivity(Intent(this, MediaPlayerActivity::class.java))
-        })
+        }, 6, 4)
 
-        // Row 9-10: Wide Web Portal + Medium Settings
+        // Row 8-9: Wide Web Portal + Medium Settings
         addTile(LiveTileView(
             this, "Web Portal & Transfer", "⇅", 0xFF00ABA9.toInt(), 4, 2,
             backTitle = "LAN Device Portal", backBody = "Upload files & apps over Wi-Fi",
-        ) { startActivity(Intent(this, run.w10m.app.SettingsActivity::class.java)) })
+        ) { startActivity(Intent(this, run.w10m.app.SettingsActivity::class.java)) }, 8, 0)
 
         addTile(LiveTileView(this, "Settings", "⚙", 0xFF555555.toInt(), 2, 2) {
             startActivity(Intent(this, Wp81SettingsActivity::class.java))
-        })
+        }, 8, 4)
 
-        // Row 11-12: Clean-room ImMobile-inspired Power Tools row
+        // Row 10-11: Clean-room ImMobile-inspired Power Tools row
         addTile(LiveTileView(this, "Terminal", ">_", 0xFF222222.toInt(), 2, 2, backTitle = "C:\\> Shell", backBody = "JS · selftest · ffu") {
             startActivity(Intent(this, TerminalActivity::class.java))
-        })
+        }, 10, 0)
         addTile(LiveTileView(this, "Registry", "◫", 0xFF825A2C.toInt(), 2, 2, backTitle = "regf Viewer", backBody = "HKLM Hives") {
             startActivity(Intent(this, RegistryViewerActivity::class.java))
-        })
+        }, 10, 2)
         addTile(LiveTileView(this, "SysMon", "◈", 0xFF008A00.toInt(), 1, 1) {
             startActivity(Intent(this, SystemMonitorActivity::class.java))
-        })
+        }, 10, 4)
         addTile(LiveTileView(this, "GitHub", "★", 0xFF0050EF.toInt(), 1, 1) {
             startActivity(Intent(this, GitHubBrowserActivity::class.java))
-        })
+        }, 10, 5)
 
         wrap.addView(grid)
 

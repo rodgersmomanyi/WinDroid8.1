@@ -122,6 +122,7 @@ class FileManagerPlusActivity : Activity() {
             topMargin = Wp81Theme.dp(this@FileManagerPlusActivity, 8)
         })
 
+        Wp81Theme.applyInsets(root, 14, 10, 14, 10)
         setContentView(root)
         render()
     }

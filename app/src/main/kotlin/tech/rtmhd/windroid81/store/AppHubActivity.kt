@@ -86,6 +86,7 @@ class AppHubActivity : Activity() {
             addView(content)
         }
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        Wp81Theme.applyInsets(root, 14, 10, 14, 10)
         setContentView(root)
         render()
     }

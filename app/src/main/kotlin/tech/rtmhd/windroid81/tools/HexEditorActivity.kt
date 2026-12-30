@@ -99,6 +99,7 @@ class HexEditorActivity : Activity() {
         }
         val scroll = ScrollView(this).apply { setBackgroundColor(0xFF0B0E14.toInt()); addView(hexView) }
         root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        Wp81Theme.applyInsets(root, 12, 10, 12, 10)
         setContentView(root)
         render()
     }

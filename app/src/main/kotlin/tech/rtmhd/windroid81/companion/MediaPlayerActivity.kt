@@ -106,6 +106,7 @@ class MediaPlayerActivity : Activity() {
             topMargin = Wp81Theme.dp(this@MediaPlayerActivity, 10)
         })
 
+        Wp81Theme.applyInsets(root, 14, 10, 14, 10)
         setContentView(root)
         scanLibrary()
     }

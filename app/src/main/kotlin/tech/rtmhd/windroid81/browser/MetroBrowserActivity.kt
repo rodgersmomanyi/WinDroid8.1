@@ -208,6 +208,7 @@ class MetroBrowserActivity : Activity() {
         }
         rootFrame.addView(fullscreenContainer, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
+        Wp81Theme.applyInsets(mainCol)
         setContentView(rootFrame)
         updateLiteBadge()
 

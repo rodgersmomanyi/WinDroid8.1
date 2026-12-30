@@ -99,6 +99,7 @@ class TextEditorActivity : Activity() {
             setPadding(0, Wp81Theme.dp(this@TextEditorActivity, 6), 0, 0)
         }
         root.addView(status)
+        Wp81Theme.applyInsets(root, 12, 10, 12, 10)
         setContentView(root)
     }
 
