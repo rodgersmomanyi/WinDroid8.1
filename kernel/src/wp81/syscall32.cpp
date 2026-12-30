@@ -713,6 +713,88 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         return st::INVALID_INFO_CLASS;
     }
 
+    if (std::strcmp(name, "NtQuerySystemInformationEx") == 0) {
+        const u32 cls = arg32(r, sp, 0);
+        const u32 in_buf = arg32(r, sp, 1);
+        const u32 in_len = arg32(r, sp, 2);
+        const u32 out_buf = arg32(r, sp, 3);
+        const u32 out_len = arg32(r, sp, 4);
+        const u32 ret_ptr = arg32(r, sp, 5);
+        if (cls == 0x6B) {  // SystemLogicalProcessorInformationEx (32-bit ARMNT)
+            const u32 rel = (in_buf && in_len >= 4 && is_valid_mem32(in_buf, 4)) ? read_u32(in_buf) : 0xFFFFu;
+            std::vector<u8> blob;
+            auto push_u32_v = [&](u32 v) {
+                const size_t pos = blob.size();
+                blob.resize(pos + 4);
+                std::memcpy(blob.data() + pos, &v, 4);
+            };
+            auto append_zeros = [&](size_t n) { blob.resize(blob.size() + n, 0); };
+            auto append_proc_rel = [&](u32 rtype) {
+                // Header (8) + PROCESSOR_RELATIONSHIP (24 + GROUP_AFFINITY(12) = 36) = 44 (0x2C)
+                push_u32_v(rtype);
+                push_u32_v(44);
+                const size_t base = blob.size();
+                append_zeros(36);
+                blob[base + 22] = 1;  // GroupCount = 1 (u16 at +0x16)
+                u32 mask = 1;
+                std::memcpy(blob.data() + base + 24, &mask, 4);  // GroupMask[0].Mask = 1
+            };
+            auto append_numa_rel = [&]() {
+                // Header (8) + NUMA_NODE_RELATIONSHIP (24 + GROUP_AFFINITY(12) = 36) = 44 (0x2C)
+                push_u32_v(1);
+                push_u32_v(44);
+                const size_t base = blob.size();
+                append_zeros(36);
+                u32 mask = 1;
+                std::memcpy(blob.data() + base + 24, &mask, 4);  // GroupMask.Mask = 1
+            };
+            auto append_group_rel = [&]() {
+                // Header (8) + GROUP_RELATIONSHIP (24 + PROCESSOR_GROUP_INFO(44) = 68) = 76 (0x4C)
+                push_u32_v(4);
+                push_u32_v(76);
+                const size_t base = blob.size();
+                append_zeros(68);
+                blob[base + 0] = 1;   // MaximumGroupCount = 1
+                blob[base + 2] = 1;   // ActiveGroupCount = 1
+                blob[base + 24] = 1;  // GroupInfo[0].MaximumProcessorCount = 1
+                blob[base + 25] = 1;  // GroupInfo[0].ActiveProcessorCount = 1
+                u32 mask = 1;
+                std::memcpy(blob.data() + base + 24 + 40, &mask, 4);  // ActiveProcessorMask = 1
+            };
+            if (rel == 0xFFFFu) {
+                append_proc_rel(0);
+                append_numa_rel();
+                append_proc_rel(3);
+                append_group_rel();
+            } else if (rel == 0 || rel == 3) {
+                append_proc_rel(rel);
+            } else if (rel == 1) {
+                append_numa_rel();
+            } else if (rel == 4) {
+                append_group_rel();
+            } else if (rel == 2) {
+                // RelationCache: Header(8) + CACHE_RELATIONSHIP(32 + 12 = 44) = 52
+                push_u32_v(2);
+                push_u32_v(52);
+                const size_t base = blob.size();
+                append_zeros(44);
+                blob[base + 0] = 1;  // Level 1
+                blob[base + 1] = 4;  // Associativity
+                blob[base + 2] = 64; // LineSize
+                u32 csz = 32768, ctype = 2, mask = 1;
+                std::memcpy(blob.data() + base + 4, &csz, 4);
+                std::memcpy(blob.data() + base + 8, &ctype, 4);
+                std::memcpy(blob.data() + base + 32, &mask, 4);
+            }
+            const u32 need = static_cast<u32>(blob.size());
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, need);
+            if (out_len < need || !out_buf || !is_writable_mem32(out_buf, need)) return st::INFO_LENGTH_MISMATCH;
+            if (need > 0) std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(out_buf)), blob.data(), need);
+            return st::SUCCESS;
+        }
+        return st::INVALID_INFO_CLASS;
+    }
+
     if (std::strcmp(name, "NtQueryInformationProcess") == 0) {
         const u32 cls = arg32(r, sp, 1);
         const u32 buf = arg32(r, sp, 2);
@@ -1433,6 +1515,95 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     }
     if (std::strcmp(name, "NtAlertThreadByThreadId") == 0) {
         return call_nt64(name, {arg32(r, sp, 0)});
+    }
+    if (std::strcmp(name, "NtCreateWaitCompletionPacket") == 0 ||
+        std::strcmp(name, "NtCreateIoCompletion") == 0 ||
+        std::strcmp(name, "NtOpenIoCompletion") == 0 ||
+        std::strcmp(name, "NtCreateTimer") == 0 ||
+        std::strcmp(name, "NtOpenTimer") == 0 ||
+        std::strcmp(name, "NtCreateTimer2") == 0 ||
+        std::strcmp(name, "NtCreateIRTimer") == 0 ||
+        std::strcmp(name, "NtOpenSession") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {
+            reinterpret_cast<u64>(h64),
+            arg32(r, sp, 1),
+            widen_oa(arg32(r, sp, 2)),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtAllocateReserveObject") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {
+            reinterpret_cast<u64>(h64),
+            widen_oa(arg32(r, sp, 1)),
+            arg32(r, sp, 2),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtAssociateWaitCompletionPacket") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            expand_handle(arg32(r, sp, 1)),
+            expand_handle(arg32(r, sp, 2)),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+            arg32(r, sp, 5),
+            arg32(r, sp, 6),
+            arg32(r, sp, 7),
+        });
+    }
+    if (std::strcmp(name, "NtCancelWaitCompletionPacket") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1)});
+    }
+    if (std::strcmp(name, "NtSetIoCompletion") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), arg32(r, sp, 2), arg32(r, sp, 3), arg32(r, sp, 4),
+        });
+    }
+    if (std::strcmp(name, "NtSetIoCompletionEx") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)), expand_handle(arg32(r, sp, 1)),
+            arg32(r, sp, 2), arg32(r, sp, 3), arg32(r, sp, 4), arg32(r, sp, 5),
+        });
+    }
+    if (std::strcmp(name, "NtSetTimer") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), arg32(r, sp, 2),
+            arg32(r, sp, 3), arg32(r, sp, 4), arg32(r, sp, 5), arg32(r, sp, 6),
+        });
+    }
+    if (std::strcmp(name, "NtCancelTimer") == 0 || std::strcmp(name, "NtCancelTimer2") == 0 ||
+        std::strcmp(name, "NtSetIRTimer") == 0 || std::strcmp(name, "NtSetTimer2") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), arg32(r, sp, 2), arg32(r, sp, 3)});
+    }
+    if (std::strcmp(name, "NtQueryTimer") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), arg32(r, sp, 2), arg32(r, sp, 3), arg32(r, sp, 4),
+        });
+    }
+    if (std::strcmp(name, "NtCreateWorkerFactory") == 0) {
+        // Return a placeholder WorkerFactory handle so ntdll threadpool init succeeds without spawning
+        // a 64-bit native host thread on an ARM32 StartRoutine.
+        const u32 h_ptr = arg32(r, sp, 0);
+        const u64 h = handles().insert(std::make_shared<Generic>(ObjType::WorkerFactory), arg32(r, sp, 1));
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(h));
+        return st::SUCCESS;
+    }
+    if (std::strcmp(name, "NtSetInformationWorkerFactory") == 0 ||
+        std::strcmp(name, "NtReleaseWorkerFactoryWorker") == 0 ||
+        std::strcmp(name, "NtShutdownWorkerFactory") == 0 ||
+        std::strcmp(name, "NtWorkerFactoryWorkerReady") == 0 ||
+        std::strcmp(name, "NtNotifyChangeSession") == 0) {
+        return st::SUCCESS;
     }
     if (std::strcmp(name, "NtCreatePort") == 0 || std::strcmp(name, "NtCreateWaitablePort") == 0) {
         const u32 h_ptr = arg32(r, sp, 0);
