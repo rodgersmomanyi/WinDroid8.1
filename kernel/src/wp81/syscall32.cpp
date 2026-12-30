@@ -134,7 +134,7 @@ bool decode_thumb2_syscall_stub(u64 addr, u32& ssn_out) {
                 cur = (base >> rot) | (base << (32 - rot));
                 have_ssn = true;
             }
-        } else if ((hw1 & 0xFBF0) == 0xF44F && (hw2 & 0x8F00) == 0x0C00) {
+        } else if ((hw1 & 0xFBFF) == 0xF44F && (hw2 & 0x8F00) == 0x0C00) {
             // MOV.W r12, #modified_imm (T2 alt mask)
             const u32 i = (hw1 >> 10) & 1;
             const u32 imm3 = (hw2 >> 12) & 0x7;
@@ -157,6 +157,31 @@ u64 now_qpc_100ns() {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<u64>(ts.tv_sec) * 10'000'000ull + static_cast<u64>(ts.tv_nsec) / 100ull;
 }
+
+struct ThunkScratch {
+    u8* base = nullptr;
+    size_t used = 0;
+    static constexpr size_t kSize = 0x10000;
+    void reset() {
+        if (!base) {
+            u32 addr = 0;
+            if (nt_success(alloc_guest32(addr, kSize, PAGE_READWRITE))) {
+                base = reinterpret_cast<u8*>(static_cast<uintptr_t>(addr));
+            }
+        }
+        used = 0;
+    }
+    template <typename T>
+    T* alloc(size_t count = 1) {
+        used = (used + 15u) & ~15u;
+        const size_t bytes = sizeof(T) * count;
+        if (!base || used + bytes > kSize) return nullptr;
+        auto* p = reinterpret_cast<T*>(base + used);
+        std::memset(p, 0, bytes);
+        used += bytes;
+        return p;
+    }
+};
 
 NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, bool& handled) {
     handled = true;
@@ -384,30 +409,6 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         return static_cast<NTSTATUS>(fn(c));
     };
 
-    struct ThunkScratch {
-        u8* base = nullptr;
-        size_t used = 0;
-        static constexpr size_t kSize = 0x10000;
-        void reset() {
-            if (!base) {
-                u32 addr = 0;
-                if (nt_success(alloc_guest32(addr, kSize, PAGE_READWRITE))) {
-                    base = reinterpret_cast<u8*>(static_cast<uintptr_t>(addr));
-                }
-            }
-            used = 0;
-        }
-        template <typename T>
-        T* alloc(size_t count = 1) {
-            used = (used + 15u) & ~15u;
-            const size_t bytes = sizeof(T) * count;
-            if (!base || used + bytes > kSize) return nullptr;
-            auto* p = reinterpret_cast<T*>(base + used);
-            std::memset(p, 0, bytes);
-            used += bytes;
-            return p;
-        }
-    };
     thread_local ThunkScratch scratch;
     scratch.reset();
 

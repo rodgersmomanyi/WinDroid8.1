@@ -88,61 +88,97 @@ object LiveStoreHelper {
         }
     }
 
+    private val VERSION_REGEX = Regex("""Current version:\s*([^<\s]+)""")
+    private val MIN_OS_REGEX = Regex("""Min\.\s*system version:\s*([^<\s]+)""")
+
     /**
-     * Fetches a human-readable summary of the latest release from the public Zinc RSS feed
-     * (no API key required).
+     * Fetches the live current version directly from the `store.live.net.co` app detail page
+     * (no API key required). Falls back to Zinc RSS only if explicitly requested.
      */
-    fun fetchZincRssSummary(rssUrl: String): Result<String> = runCatching {
-        val conn = (URL(rssUrl).openConnection() as HttpURLConnection).apply {
+    fun fetchAppPageVersion(appPageUrl: String): Result<String> = runCatching {
+        val conn = (URL(appPageUrl).openConnection() as HttpURLConnection).apply {
             connectTimeout = 10_000
             readTimeout = 12_000
             setRequestProperty("User-Agent", USER_AGENT)
-            setRequestProperty("Accept", "application/rss+xml, application/xml, text/xml")
+            setRequestProperty("Accept", "text/html,application/xhtml+xml")
         }
         try {
             val code = conn.responseCode
-            if (code !in 200..299) throw IllegalStateException("RSS HTTP $code")
-            val xml = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val parser = XmlPullParserFactory.newInstance().newPullParser()
-            parser.setInput(StringReader(xml))
-            var inItem = false
-            var tag = ""
-            var itemTitle = ""
-            var pubDate = ""
-            var channelTitle = ""
-            while (parser.eventType != XmlPullParser.END_DOCUMENT) {
-                when (parser.eventType) {
-                    XmlPullParser.START_TAG -> {
-                        tag = parser.name.orEmpty()
-                        if (tag.equals("item", ignoreCase = true)) inItem = true
-                    }
-                    XmlPullParser.TEXT -> {
-                        val t = parser.text?.trim().orEmpty()
-                        if (t.isNotEmpty()) {
-                            if (inItem) {
-                                if (tag.equals("title", true) && itemTitle.isEmpty()) itemTitle = t
-                                if (tag.equals("pubDate", true) && pubDate.isEmpty()) pubDate = t
-                            } else if (tag.equals("title", true) && channelTitle.isEmpty()) {
-                                channelTitle = t
-                            }
-                        }
-                    }
-                    XmlPullParser.END_TAG -> {
-                        if (parser.name.equals("item", ignoreCase = true)) break
-                        tag = ""
-                    }
-                }
-                parser.next()
-            }
+            if (code !in 200..299) throw IllegalStateException("HTTP $code")
+            val html = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val ver = VERSION_REGEX.find(html)?.groupValues?.get(1)
+            val minOs = MIN_OS_REGEX.find(html)?.groupValues?.get(1)
             when {
-                itemTitle.isNotEmpty() && pubDate.isNotEmpty() -> "$itemTitle (${pubDate.take(16)})"
-                itemTitle.isNotEmpty() -> itemTitle
-                channelTitle.isNotEmpty() -> channelTitle
-                else -> "Live feed reachable"
+                ver != null && minOs != null -> "v$ver (min OS $minOs)"
+                ver != null -> "v$ver"
+                else -> "Live portal reachable"
             }
         } finally {
             conn.disconnect()
         }
+    }
+
+    /**
+     * Fetches a human-readable summary of the latest release from the public Zinc RSS feed
+     * (falls back to scraping `store.live.net.co/app/{id}` when Zinc returns AC1 missing API key).
+     */
+    fun fetchZincRssSummary(rssUrl: String): Result<String> {
+        val rssResult = runCatching {
+            val conn = (URL(rssUrl).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 10_000
+                readTimeout = 12_000
+                setRequestProperty("User-Agent", USER_AGENT)
+                setRequestProperty("Accept", "application/rss+xml, application/xml, text/xml")
+            }
+            try {
+                val code = conn.responseCode
+                if (code !in 200..299) throw IllegalStateException("RSS HTTP $code")
+                val xml = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+                val parser = XmlPullParserFactory.newInstance().newPullParser()
+                parser.setInput(StringReader(xml))
+                var inItem = false
+                var tag = ""
+                var itemTitle = ""
+                var pubDate = ""
+                var channelTitle = ""
+                while (parser.eventType != XmlPullParser.END_DOCUMENT) {
+                    when (parser.eventType) {
+                        XmlPullParser.START_TAG -> {
+                            tag = parser.name.orEmpty()
+                            if (tag.equals("item", ignoreCase = true)) inItem = true
+                        }
+                        XmlPullParser.TEXT -> {
+                            val t = parser.text?.trim().orEmpty()
+                            if (t.isNotEmpty()) {
+                                if (inItem) {
+                                    if (tag.equals("title", true) && itemTitle.isEmpty()) itemTitle = t
+                                    if (tag.equals("pubDate", true) && pubDate.isEmpty()) pubDate = t
+                                } else if (tag.equals("title", true) && channelTitle.isEmpty()) {
+                                    channelTitle = t
+                                }
+                            }
+                        }
+                        XmlPullParser.END_TAG -> {
+                            if (parser.name.equals("item", ignoreCase = true)) break
+                            tag = ""
+                        }
+                    }
+                    parser.next()
+                }
+                when {
+                    itemTitle.isNotEmpty() && pubDate.isNotEmpty() -> "$itemTitle (${pubDate.take(16)})"
+                    itemTitle.isNotEmpty() -> itemTitle
+                    channelTitle.isNotEmpty() -> channelTitle
+                    else -> "Live feed reachable"
+                }
+            } finally {
+                conn.disconnect()
+            }
+        }
+        if (rssResult.isSuccess) return rssResult
+        val appId = rssUrl.substringAfterLast('/').takeIf { it.all(Char::isDigit) && it.isNotEmpty() }
+            ?: return rssResult
+        return fetchAppPageVersion("https://store.live.net.co/app/$appId")
     }
 
     /**
