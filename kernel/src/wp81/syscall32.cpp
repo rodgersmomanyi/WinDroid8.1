@@ -338,6 +338,19 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &mr, sizeof(mr));
             return st::SUCCESS;
         }
+        if (cls == 4) {  // MemoryWorkingSetExInformation (32-bit: array of {u32 Va, u32 Attrs})
+            if (!is_writable_mem32(buf, len)) return st::ACCESS_VIOLATION;
+            for (u32 at = buf; at + 8 <= buf + len; at += 8) {
+                MemInfo mi{};
+                u32 attrs = 0;
+                if (as.query(read_u32(at), mi) && mi.State == MEM_COMMIT) {
+                    attrs = 1u | ((mi.Protect & 0x7FFu) << 4) | (mi.Type != MEM_PRIVATE ? (1u << 15) : 0u);
+                }
+                write_u32(at + 4, attrs);
+            }
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, len);
+            return st::SUCCESS;
+        }
         if (cls == 6) {  // MemoryImageInformation (32-bit, 0x0C bytes)
             struct MemImage32 {
                 u32 ImageBase;
@@ -402,6 +415,9 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     if (std::strcmp(name, "NtTraceControl") == 0) {
         const u32 ret_len = arg32(r, sp, 5);
         if (ret_len && is_writable_mem32(ret_len, 4)) write_u32(ret_len, 0);
+        return st::SUCCESS;
+    }
+    if (std::strcmp(name, "NtApphelpCacheControl") == 0) {
         return st::SUCCESS;
     }
     if (std::strcmp(name, "NtDisplayString") == 0) {

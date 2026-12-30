@@ -264,6 +264,13 @@ NTSTATUS map_pe32_armnt(const std::string& host_path, u32& base_out, ImageInfo& 
     const i32 delta = static_cast<i32>(base) - static_cast<i32>(info_out.image_base);
     if (delta != 0) {
         apply_relocations_arm32(dst, img_size, info_out.reloc_rva, info_out.reloc_size, delta);
+        // Update OptionalHeader.ImageBase in the mapped PE32 header so ntdll!LdrpInitializeProcess
+        // does not relocate the image a second time!
+        u32 pe_off = 0;
+        std::memcpy(&pe_off, dst + 0x3C, 4);
+        if (pe_off + 24 + 0x20 <= img_size) {
+            std::memcpy(dst + pe_off + 24 + 0x1C, &base, 4);
+        }
     }
 
     base_out = base;
