@@ -255,6 +255,7 @@ static NTSTATUS open_file(Call& c, u64 handle_out, u32 access, u64 attrs, u64 io
                 return s;
             }
         }
+        else if (d == u"MAILSLOT" || d.compare(0, 9, u"MAILSLOT\\") == 0) f = make_fd_file(-1, false, Device::Null);
         else if (d == u"MOUNTPOINTMANAGER") f = make_fd_file(-1, false, Device::Mount);
         else if (d == u"PNTSPEAKER") f = make_fd_file(-1, false, Device::Sound);  // nt/sound.cpp
         else if (d == u"PNTCAMERA") f = make_fd_file(-1, false, Device::Camera);  // nt/camera.cpp

@@ -1707,6 +1707,47 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     if (std::strcmp(name, "NtDeleteValueKey") == 0) {
         return call_nt64(name, {expand_handle(arg32(r, sp, 0)), widen_ustr(arg32(r, sp, 1))});
     }
+    if (std::strcmp(name, "NtLoadKey") == 0) {
+        return call_nt64(name, {widen_oa(arg32(r, sp, 0)), widen_oa(arg32(r, sp, 1))});
+    }
+    if (std::strcmp(name, "NtLoadKey2") == 0) {
+        return call_nt64(name, {widen_oa(arg32(r, sp, 0)), widen_oa(arg32(r, sp, 1)), arg32(r, sp, 2)});
+    }
+    if (std::strcmp(name, "NtLoadKeyEx") == 0) {
+        return call_nt64(name, {
+            widen_oa(arg32(r, sp, 0)), widen_oa(arg32(r, sp, 1)), arg32(r, sp, 2),
+            expand_handle(arg32(r, sp, 3)), expand_handle(arg32(r, sp, 4)), arg32(r, sp, 5),
+            arg32(r, sp, 6), arg32(r, sp, 7),
+        });
+    }
+    if (std::strcmp(name, "NtCreateUserProcess") == 0) {
+        // Log the exact 32-bit child executable and command line SMSS.EXE is attempting to launch!
+        const u32 pp_addr = arg32(r, sp, 8);
+        std::string img_str = "(unknown)", cmd_str;
+        auto read_u32_str = [&](u32 us_addr) -> std::string {
+            if (!us_addr || !is_valid_mem32(us_addr, sizeof(UnicodeString32))) return {};
+            UnicodeString32 us{};
+            std::memcpy(&us, reinterpret_cast<const void*>(static_cast<uintptr_t>(us_addr)), sizeof(us));
+            std::string out;
+            if (us.Buffer && us.Length && is_valid_mem32(us.Buffer, us.Length)) {
+                const auto* w = reinterpret_cast<const u16*>(static_cast<uintptr_t>(us.Buffer));
+                for (u32 i = 0; i < us.Length / 2 && i < 256; ++i) {
+                    out.push_back(w[i] >= 32 && w[i] < 128 ? static_cast<char>(w[i]) : '?');
+                }
+            }
+            return out;
+        };
+        if (pp_addr && is_valid_mem32(pp_addr, sizeof(RtlUserProcessParameters32))) {
+            img_str = read_u32_str(pp_addr + offsetof(RtlUserProcessParameters32, ImagePathName));
+            cmd_str = read_u32_str(pp_addr + offsetof(RtlUserProcessParameters32, CommandLine));
+        }
+        PN_INFO("[wp81-spawn] NtCreateUserProcess image=\"%s\" cmd=\"%s\"", img_str.c_str(), cmd_str.c_str());
+        if (g_verbose >= 1) {
+            std::fprintf(stderr, "[wp81-spawn] NtCreateUserProcess image=\"%s\" cmd=\"%s\"\n", img_str.c_str(), cmd_str.c_str());
+            std::fflush(stderr);
+        }
+        return st::NOT_IMPLEMENTED;
+    }
     if (std::strcmp(name, "NtFlushBuffersFile") == 0) {
         return call_nt64(name, {expand_handle(arg32(r, sp, 0)), narrow_iosb(arg32(r, sp, 1))});
     }
