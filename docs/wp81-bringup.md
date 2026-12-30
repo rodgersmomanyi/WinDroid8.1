@@ -39,6 +39,38 @@ wp81-ffu extract path/to/RM974_WP81.ffu ./drive_c --partition MainOS
 3. **Phase 3**: Bring up `csrss.exe`, `wininit.exe`, `services.exe`, `lsass.exe`, and registry journal integration.
 4. **Phase 4**: WP8.1 `Compositor.exe` / Chambers / StartHost presentation to the WinDroid surface framebuffer.
 
+## Lumia 930 Real-Image Status (Pixel 7 Pro Hardware)
+
+Tested on **Google Pixel 7 Pro** (`cheetah`, Android 17 / API 37, 4096-byte pages) with commit `619b528` (`WinDroid8.1-619b528.apk`, `5,037,119` bytes, SHA-256 `B3DDD53DF1EB666F388790395CF15083846E48D9599AE530399298CC18B3754F`):
+
+- **Image (stored outside git)**: Nokia Lumia 930 (`RM-1045`, `059W0H8`, WP8.1 Denim `02540.00019.15236.45005`)
+  - Archive: `RM1045_059W0H8_02540.00019.15236.45005_078.zip` (`1,010,369,076` bytes, SHA-1 `38b26a385c2f4ee463297d259f216aa2b0df2bb5` verified)
+  - FFU: `RM1045_02540.00019.15236.45005_RETAIL_prod_signed_1013_02684C_000-IT.ffu` (`1,873,805,312` bytes, `Nokia.MSM8974.P6180`, 128 KB blocks, `MainOS` = `2.40 GB`)
+  - On device: `/sdcard/Download/Lumia930_WP81.ffu` (ready to import via `MainActivity` → *Import local image file*)
+- **Extraction (`libwp81ffu.so`)**:
+  - `inspect --json`: `"ntdll":{"machine":"0x01c4","os_major":6,"os_minor":3,"is_wp81":true}`
+  - `extract --partition MainOS`: **14,337 files** extracted cleanly in 38 s with **0** `$*` NTFS metadata files (`INDX` USA fixup bug fixed in `bd83870`; verified `ProvisionDataCriticalSettings.cab`, `PROGRAMS/APPCORNER`, `PROGRAMS/INTERNETEXPLORER`, and `Windows/system32/InnerCircleRes.dll`).
+- **Kernel self-test & real boot milestones (`libpocketnt.so`)**:
+  - `--wp81-selftest`: **PASS** (`exit=0`, `arch=ARMNT-Thumb2`, `nt_version=6.3.14219`, `teb32=0x00011000`, `syscalls=3`, `faults=0`).
+  - `--root /data/local/tmp/wp81_mainos -v --wp81-boot` (zero manual symlinks):
+    - `SYSTEM` hive loaded (`[registry] this process looks after the index`)
+    - Timezone matched (`[time] Europe/Helsinki is "FLE Standard Time"`)
+    - `NTDLL.DLL` mapped at preferred base `0x6A200000` (`delta=+0`, `size=0x14b000`)
+    - **433 ARM32 Thumb-2 syscall stubs scanned** (**307 mapped to PocketNT handlers**)
+    - `SMSS.EXE` mapped at `0x00010000` (`entry=0x000185e1`, `size=0x1b000`)
+    - `ApiSetMap` (`65,536` bytes) mapped at `0x00140000`
+    - Entered real `ntdll!LdrInitializeThunk` (`0x6A2397E9`, `RtlUserThreadStart=0x6A256411`)
+- **Current blocker**:
+  - Immediately after entering `ntdll!LdrInitializeThunk` — **before any NT syscall is dispatched** (`last_ssn=0xffffffff`) — a host-side NULL dereference occurs:
+    ```text
+    [wp81-CRASH] sig=11 si_addr=0x0 host_pc=0x7b85add00c host_lr=0x642b88 host_sp=0x7fe12a7870 guest_pc=0x6a2397e8 last_ssn=0xffffffff (none)
+    ```
+  - Verified `NTDLL.DLL` bytes at `0x397E8` are valid Thumb-2 (`push.w {r3,r4,r11,lr}; add.w r11,sp,#8; mov r4,r0; bl LdrpInitialize; ...`).
+- **Next steps**:
+  1. Symbolize `host_pc`/`host_lr` (and log `/proc/self/maps` + `dladdr` in `wp81_crash_handler`, or inspect `engine32.cpp`'s Dynarmic A32 config vs `wow/engine.cpp`'s `fastmem_pointer = 0` / `inline_windows_cp15 = true` / `SetTpidrurw`).
+  2. Get past `LdrInitializeThunk` into the first `SMSS.EXE` syscalls (`[wp81-sys]` / `[wp81-missing]`).
+  3. Iteratively implement missing NT 6.3 syscalls and process spawning (`csrss.exe` → `wininit.exe` → `services.exe` → `lsass.exe` → `Compositor.exe` / Start Screen).
+
 ## Legal Note
 
 This repository contains **no Microsoft binaries, `.ffu` images, `.xap` packages, or copyrighted assets**. Users supply their own legitimately obtained FFU/XAP files on device.
