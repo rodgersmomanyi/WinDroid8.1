@@ -1119,17 +1119,68 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         return call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1)});
     }
     if (std::strcmp(name, "NtQuerySection") == 0) {
+        const u64 h = expand_handle(arg32(r, sp, 0));
+        const u32 cls = arg32(r, sp, 1);
+        const u32 buf = arg32(r, sp, 2);
+        const u32 len = arg32(r, sp, 3);
         const u32 ret_ptr = arg32(r, sp, 4);
-        auto* ret64 = scratch.alloc<u64>(1);
-        NTSTATUS s = call_nt64(name, {
-            expand_handle(arg32(r, sp, 0)),
-            arg32(r, sp, 1),
-            arg32(r, sp, 2),
-            arg32(r, sp, 3),
-            ret_ptr && ret64 ? reinterpret_cast<u64>(ret64) : 0,
-        });
-        if (ret_ptr && ret64 && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, static_cast<u32>(*ret64));
-        return s;
+        NTSTATUS s = st::SUCCESS;
+        auto sec = ref_as<Section>(h, ObjType::Section, s);
+        if (!sec) return s;
+        if (cls == 0) {  // SectionBasicInformation32 (16 bytes)
+            struct SecBasic32 { u32 BaseAddress; u32 Attributes; u64 Size; };
+            static_assert(sizeof(SecBasic32) == 16);
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, sizeof(SecBasic32));
+            if (len < sizeof(SecBasic32) || !is_writable_mem32(buf, sizeof(SecBasic32))) return st::INFO_LENGTH_MISMATCH;
+            SecBasic32 sb{0, sec->attrs, sec->size};
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &sb, sizeof(sb));
+            return st::SUCCESS;
+        }
+        if (cls == 1) {  // SectionImageInformation32 (48 bytes = 0x30)
+            if (!sec->image) return st::SECTION_NOT_IMAGE;
+            struct SecImg32 {
+                u32 TransferAddress;
+                u32 ZeroBits;
+                u32 MaximumStackSize;
+                u32 CommittedStackSize;
+                u32 SubSystemType;
+                u16 SubSystemMinorVersion;
+                u16 SubSystemMajorVersion;
+                u16 MinorOperatingSystemVersion;
+                u16 MajorOperatingSystemVersion;
+                u16 ImageCharacteristics;
+                u16 DllCharacteristics;
+                u16 Machine;
+                u8 ImageContainsCode;
+                u8 ImageFlags;
+                u32 LoaderFlags;
+                u32 ImageFileSize;
+                u32 CheckSum;
+            };
+            static_assert(sizeof(SecImg32) == 0x30);
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, sizeof(SecImg32));
+            if (len < sizeof(SecImg32) || !is_writable_mem32(buf, sizeof(SecImg32))) return st::INFO_LENGTH_MISMATCH;
+            const auto& img = sec->img;
+            SecImg32 si{};
+            si.TransferAddress = static_cast<u32>(img.image_base + img.entry_rva);
+            si.MaximumStackSize = static_cast<u32>(img.stack_reserve);
+            si.CommittedStackSize = static_cast<u32>(img.stack_commit);
+            si.SubSystemType = img.subsystem;
+            si.SubSystemMinorVersion = img.subsystem_minor;
+            si.SubSystemMajorVersion = img.subsystem_major;
+            si.MinorOperatingSystemVersion = img.os_minor;
+            si.MajorOperatingSystemVersion = img.os_major;
+            si.ImageCharacteristics = img.characteristics;
+            si.DllCharacteristics = img.dll_characteristics;
+            si.Machine = img.machine;
+            si.ImageContainsCode = img.contains_code ? 1 : 0;
+            si.LoaderFlags = img.loader_flags;
+            si.ImageFileSize = img.file_size;
+            si.CheckSum = img.checksum;
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &si, sizeof(si));
+            return st::SUCCESS;
+        }
+        return st::INVALID_INFO_CLASS;
     }
 
     // -- Registry --
