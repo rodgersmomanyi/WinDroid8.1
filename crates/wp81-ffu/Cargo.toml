@@ -1,0 +1,8 @@
+[package]
+name = "wp81-ffu"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust Microsoft FFU v1/v2 + GPT + read-only NTFS MainOS unpacker for WinDroid8.1"
+license = "GPL-3.0-or-later"
+
+[dependencies]

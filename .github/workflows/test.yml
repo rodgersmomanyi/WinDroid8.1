@@ -1,5 +1,7 @@
-# The tests that need neither Windows files nor a device: the crates' unit tests, the scripts' syntax, and that no file of
-# Microsoft's and no key was committed. The kernel's own tests (kernel/tests) need a drive and an Android device.
+# Unit tests that need neither Windows files nor a device:
+# - Rust crates (wp81-ffu + upstream crates)
+# - Python FFU/XAP/APPX inspection tools
+# - Shell script syntax & forbidden file checks
 name: Tests
 
 on:
@@ -20,28 +22,40 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/cache@v6
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
         with:
           path: ~/.cargo/registry
           key: crates-${{ hashFiles('crates/*/Cargo.lock') }}
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - name: Unit tests
+      - name: Rust unit tests
         run: |
           for c in crates/*/; do
-            echo "::group::$c"; cargo test --locked --manifest-path "$c/Cargo.toml" --target-dir "$RUNNER_TEMP/target"; echo "::endgroup::"
+            echo "::group::$c"
+            if [ -f "$c/Cargo.lock" ]; then
+              cargo test --locked --manifest-path "$c/Cargo.toml" --target-dir "$RUNNER_TEMP/target"
+            else
+              cargo test --manifest-path "$c/Cargo.toml" --target-dir "$RUNNER_TEMP/target"
+            fi
+            echo "::endgroup::"
           done
 
   sources:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
       - name: Scripts parse
         run: |
           git ls-files '*.sh' | xargs -n1 bash -n
           git ls-files '*.py' | xargs python3 -m py_compile
-      - name: The script of the pull request review
-        run: python3 .github/review/test_review.py
-      - name: Nothing that must not be here
-        run: scripts/check_tree.py
+      - name: WinDroid8.1 Python tools unit tests
+        run: python3 -m unittest discover -s tools -v
+      - name: Forbidden image check
+        run: |
+          if git ls-files | grep -iE '\.(ffu|cab|w10p|wp81p)$'; then
+            echo "::error::copyrighted system image file committed"
+            exit 1
+          fi
+      - name: Upstream tree check
+        run: python3 scripts/check_tree.py

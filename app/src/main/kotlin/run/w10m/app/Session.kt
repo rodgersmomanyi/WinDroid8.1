@@ -531,6 +531,18 @@ class Session private constructor(private val context: Context) : Link.Listener 
 
     override fun onGone() = camera.gone()
 
+    override fun onOpenUrl(url: String) {
+        main.post {
+            runCatching {
+                context.startActivity(
+                    Intent(context, tech.rtmhd.windroid81.browser.MetroBrowserActivity::class.java)
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        .putExtra(tech.rtmhd.windroid81.browser.MetroBrowserActivity.EXTRA_URL, url),
+                )
+            }
+        }
+    }
+
     override fun onEnded(restart: Boolean) {
         val mine = round
         main.post {

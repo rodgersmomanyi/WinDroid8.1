@@ -752,6 +752,17 @@ void take_line(const std::string& line, Client* from = nullptr) {
         run_program(line);
         return;
     }
+    if (line.rfind("bridge ", 0) == 0) {
+        // Bidirectional WinDroid8.1 bridge channel (clipboard sync, BROWSER_OPEN, etc.)
+        const std::string payload = line.substr(7);
+        PN_INFO("[bridge] recv: %s", payload.c_str());
+        if (payload.rfind("CLIP ", 0) == 0) {
+            std::lock_guard lk(g_held_mu);
+            g_held_clip = "p " + payload.substr(5);
+            if (ready()) input_line(g_held_clip);
+        }
+        return;
+    }
     if (phone_line(line) || camera_line(line)) return;
     if (line[0] == 'z' || line[0] == 'v') {
         if (!from) {  // for tests

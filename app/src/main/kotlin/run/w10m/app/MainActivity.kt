@@ -44,6 +44,7 @@ class MainActivity : Activity() {
     private lateinit var dark: Look
     private lateinit var guide: Guide
     private lateinit var menu: ImageView
+    private lateinit var browserQuickBtn: TextView
     private lateinit var fpsBadge: TextView
     private lateinit var look: Look
     @Volatile private var hudFrames = 0
@@ -127,7 +128,39 @@ class MainActivity : Activity() {
         }
         for (p in listOf(panel, black)) root.addView(p.apply { visibility = View.GONE }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         root.addView(guide, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        if (tech.rtmhd.windroid81.metro.Wp81Theme.gamepadEnabled(this)) {
+            val pad = tech.rtmhd.windroid81.metro.GamepadOverlay(this) { code, down ->
+                session.link?.key(code, down)
+            }
+            root.addView(pad, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        }
+        if (tech.rtmhd.windroid81.metro.Wp81Theme.trackpadEnabled(this)) {
+            val trackpad = tech.rtmhd.windroid81.tools.TrackpadOverlay(
+                this,
+                onMove = { dx, dy ->
+                    val fingers = listOf("0 2 ${(dx * 2).toInt().coerceIn(0, Session.WIDTH)} ${(dy * 2).toInt().coerceIn(0, Session.HEIGHT)}")
+                    session.link?.touch(SystemClock.uptimeMillis(), fingers)
+                },
+                onClick = { right ->
+                    if (right) session.link?.key(0x02, true) else session.link?.key(0x01, true)
+                    if (right) session.link?.key(0x02, false) else session.link?.key(0x01, false)
+                },
+            )
+            root.addView(trackpad, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        }
+        browserQuickBtn = TextView(this).apply {
+            text = "🌐"
+            gravity = Gravity.CENTER
+            textSize = 18f
+            setBackgroundColor(0x66000000)
+            setOnClickListener {
+                startActivity(Intent(this@MainActivity, tech.rtmhd.windroid81.browser.MetroBrowserActivity::class.java))
+            }
+        }
         root.addView(fpsBadge, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START))
+        root.addView(browserQuickBtn, FrameLayout.LayoutParams(look.epx(44), look.epx(44), Gravity.TOP or Gravity.END).apply {
+            rightMargin = look.epx(50)
+        })
         root.addView(menu, FrameLayout.LayoutParams(look.epx(48), look.epx(48), Gravity.TOP or Gravity.END))
         root.requestApplyInsets()
         Look.bars(this)
@@ -149,6 +182,7 @@ class MainActivity : Activity() {
         // Below the camera, if that is in the corner's height and there is room.
         val menuY = (if (!windows) bars else if (beside) maxOf((free - look.epx(48)) / 2, minOf(bars, free - look.epx(48))) else 0).toFloat()
         menu.translationY = menuY
+        browserQuickBtn.translationY = menuY
         fpsBadge.translationY = menuY
         // It is white on black there, whatever Windows' colours are: what is beside Windows' screen is black.
         menu.imageTintList = ColorStateList.valueOf(if (!windows) on.fore else if (beside) 0xBFFFFFFF.toInt() else Color.WHITE)

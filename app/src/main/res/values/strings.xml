@@ -1,5 +1,5 @@
 <resources>
-    <string name="app_name" translatable="false">WinDroid</string>
+    <string name="app_name" translatable="false">WinDroid8.1</string>
     <string name="ask_install">Install Windows</string>
     <string name="ask_install_text">Download the system image %1$s, or import a windows.w10p file that you have already.</string>
     <string name="ask_repair">Windows has to be repaired</string>
@@ -121,7 +121,7 @@
 
     <!-- Settings & Menu -->
     <string name="menu">Menu</string>
-    <string name="settings_version">WinDroid %1$s</string>
+    <string name="settings_version">WinDroid8.1 %1$s</string>
     <string name="settings_title">Settings</string>
     <string name="settings_line">%1$s: %2$s</string>
     <string name="settings_system">System</string>
@@ -192,12 +192,12 @@
     <string name="update_status_failed">Could not check: %1$s</string>
     <string name="update_last_checked">Checked %1$s</string>
     <string name="update_just_now">just now</string>
-    <string name="update_prompt_title">Update available: WinDroid v%1$s</string>
+    <string name="update_prompt_title">Update available: WinDroid8.1 v%1$s</string>
     <string name="update_prompt_size">Size: %1$s</string>
     <string name="update_prompt_image_note">Windows image %1$s is available too (optional).</string>
     <string name="update_toast_busy">An update check or download is already in progress.</string>
-    <string name="update_toast_up_to_date">WinDroid %1$s is already up to date.</string>
-    <string name="update_toast_updated">Updated to WinDroid %1$s</string>
+    <string name="update_toast_up_to_date">WinDroid8.1 %1$s is already up to date.</string>
+    <string name="update_toast_updated">Updated to WinDroid8.1 %1$s</string>
     <string name="update_toast_allow_installs">Allow WinDroid to install apps, then come back to continue updating.</string>
     <string name="update_toast_no_installer">No Android package installer is available on this device.</string>
     <string name="update_toast_failed">Update failed: %1$s</string>
@@ -220,7 +220,7 @@
     <string name="files_empty">This folder is empty. Tap “+ Import Files” to send files from Android.</string>
     <string name="files_install_badge">Install</string>
     <string name="files_action_install">Install in Windows</string>
-    <string name="files_action_export_downloads">Save to Android Downloads/WinDroid</string>
+    <string name="files_action_export_downloads">Save to Android Downloads/WinDroid8.1</string>
     <string name="files_action_save_as">Save As…</string>
     <string name="files_action_share">Share to Android app</string>
     <string name="files_action_open_android">Open in Android</string>
@@ -231,7 +231,7 @@
     <string name="files_importing">Copying files to Windows…</string>
     <string name="files_imported_count">Copied %1$d file(s) to Windows</string>
     <string name="files_imported_to">Copied %1$d file(s) to Windows %2$s</string>
-    <string name="files_exported_downloads">Saved %1$s to Android Downloads/WinDroid</string>
+    <string name="files_exported_downloads">Saved %1$s to Android Downloads/WinDroid8.1</string>
     <string name="files_saved">Saved to Android</string>
 
     <string name="portal_title">Web Device Portal (LAN / Localhost)</string>
@@ -240,7 +240,7 @@
     <string name="portal_start_failed">Could not start Web Portal server.</string>
 
     <string name="installer_title">Install Windows App</string>
-    <string name="installer_intent_label">WinDroid (Install / Send to Windows)</string>
+    <string name="installer_intent_label">WinDroid8.1 (Install / Send to Windows)</string>
     <string name="installer_settings_subtitle">Install APPX, APPXBUNDLE, MSIX, XAP, CER, or ZIP (including unsigned &amp; debug builds)</string>
     <string name="installer_subtitle">Supports signed, debug-signed, and unsigned .appx / .appxbundle / .msix / .msixbundle / .xap / .cer / .zip packages.</string>
     <string name="installer_no_package">No package selected</string>

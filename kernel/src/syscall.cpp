@@ -92,6 +92,12 @@ void log_recent_syscalls(u32 count) {
 
 void bind_service(u32 ssn, const char* name) { g_table[ssn & 0xFFFF] = registry().at(name); }
 
+Handler find_syscall_handler(const char* name) {
+    if (!name) return nullptr;
+    auto it = registry().find(name);
+    return it != registry().end() ? it->second.fn : nullptr;
+}
+
 void dispatch_syscall(u32 ssn, Call& c) {
     const Slot& s = g_table[ssn & 0xFFFF];
     u64 r;

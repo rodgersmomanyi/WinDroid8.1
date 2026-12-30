@@ -1,37 +1,47 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Launcher long-press menu on the app icon: opens SettingsActivity (patterned after tiann/iDroid). -->
 <shortcuts xmlns:android="http://schemas.android.com/apk/res/android">
     <shortcut
-        android:shortcutId="files"
+        android:shortcutId="browser"
         android:enabled="true"
         android:icon="@drawable/ic_shortcut_settings"
-        android:shortcutShortLabel="@string/files_title"
-        android:shortcutLongLabel="@string/files_title">
+        android:shortcutShortLabel="Chromium"
+        android:shortcutLongLabel="Chromium Mobile (Lite Mode)">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="run.w10m.app"
-            android:targetClass="run.w10m.app.FilesActivity" />
+            android:targetPackage="tech.rtmhd.windroid81"
+            android:targetClass="tech.rtmhd.windroid81.browser.MetroBrowserActivity" />
     </shortcut>
     <shortcut
-        android:shortcutId="install"
+        android:shortcutId="games"
         android:enabled="true"
         android:icon="@drawable/ic_shortcut_settings"
-        android:shortcutShortLabel="@string/installer_title"
-        android:shortcutLongLabel="@string/installer_title">
+        android:shortcutShortLabel="Games Hub"
+        android:shortcutLongLabel="WP8.1 Games Hub">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="run.w10m.app"
-            android:targetClass="run.w10m.app.InstallActivity" />
+            android:targetPackage="tech.rtmhd.windroid81"
+            android:targetClass="tech.rtmhd.windroid81.games.GamesHubActivity" />
+    </shortcut>
+    <shortcut
+        android:shortcutId="kernel"
+        android:enabled="true"
+        android:icon="@drawable/ic_shortcut_settings"
+        android:shortcutShortLabel="WP8.1 Kernel"
+        android:shortcutLongLabel="WP8.1 ARM32 Kernel Console">
+        <intent
+            android:action="android.intent.action.VIEW"
+            android:targetPackage="tech.rtmhd.windroid81"
+            android:targetClass="tech.rtmhd.windroid81.metro.KernelConsoleActivity" />
     </shortcut>
     <shortcut
         android:shortcutId="settings"
         android:enabled="true"
         android:icon="@drawable/ic_shortcut_settings"
-        android:shortcutShortLabel="@string/settings_title"
-        android:shortcutLongLabel="@string/settings_title">
+        android:shortcutShortLabel="Settings"
+        android:shortcutLongLabel="WinDroid8.1 Settings">
         <intent
             android:action="android.intent.action.VIEW"
-            android:targetPackage="run.w10m.app"
-            android:targetClass="run.w10m.app.SettingsActivity" />
+            android:targetPackage="tech.rtmhd.windroid81"
+            android:targetClass="tech.rtmhd.windroid81.companion.Wp81SettingsActivity" />
     </shortcut>
 </shortcuts>

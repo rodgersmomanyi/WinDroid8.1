@@ -1,0 +1,319 @@
+package tech.rtmhd.windroid81.metro
+
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
+import android.net.Uri
+import android.os.Bundle
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.widget.Button
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
+import org.json.JSONObject
+import run.w10m.app.MainActivity
+import java.io.BufferedReader
+import java.io.File
+import java.io.InputStreamReader
+import java.util.concurrent.Executors
+
+/**
+ * Windows Phone 8.1 ARM32 NT 6.3 Kernel Bring-Up Console.
+ *
+ * Lets the user:
+ *  - Run the Phase 1 Thumb-2 ARMNT self-test (`libpocketnt.so --wp81-selftest`) right on device.
+ *  - Import a Lumia WP8.1 `.ffu` file via SAF -> inspect & extract `MainOS` with `libwp81ffu.so`.
+ *  - Launch `--wp81-boot`, `--wp81-probe`, or the full W10M framebuffer (`MainActivity`).
+ *  - View live kernel logs and a tally of `[wp81-missing]` NT 6.3 syscalls.
+ */
+class KernelConsoleActivity : Activity() {
+    private val pool = Executors.newSingleThreadExecutor()
+    private lateinit var statusView: TextView
+    private lateinit var logView: TextView
+    private lateinit var missingView: TextView
+    private val logBuf = StringBuilder()
+    private val missingMap = LinkedHashMap<String, Int>()
+
+    companion object {
+        private const val REQ_FFU = 8101
+        private const val REQ_PROBE_EXE = 8102
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        val bg = Wp81Theme.bgColor(this)
+        val fg = Wp81Theme.fgColor(this)
+        val accent = Wp81Theme.accentColor(this)
+
+        window.statusBarColor = bg
+        window.navigationBarColor = Color.BLACK
+
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(bg)
+            val p = Wp81Theme.dp(this@KernelConsoleActivity, 14)
+            setPadding(p, Wp81Theme.dp(this@KernelConsoleActivity, 20), p, p)
+        }
+
+        val title = TextView(this).apply {
+            text = "wp8.1 kernel console"
+            setTextColor(fg)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 28f)
+            typeface = Wp81Theme.lightTypeface()
+        }
+        val subtitle = TextView(this).apply {
+            text = "True ARM32 (Thumb-2) NT 6.3 bring-up · Dynarmic A32 + libwp81ffu.so"
+            setTextColor(Wp81Theme.subColor(this@KernelConsoleActivity))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        }
+        root.addView(title)
+        root.addView(subtitle)
+
+        statusView = TextView(this).apply {
+            text = detectDriveSummary()
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            background = ColorDrawable(accent)
+            val p = Wp81Theme.dp(this@KernelConsoleActivity, 10)
+            setPadding(p, p, p, p)
+        }
+        root.addView(statusView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = Wp81Theme.dp(this@KernelConsoleActivity, 10)
+        })
+
+        // Action row 1
+        val row1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row1.addView(actionBtn("Run Self-Test", 0xFF008A00.toInt()) { runSelfTest() })
+        row1.addView(actionBtn("Import .FFU", 0xFF0050EF.toInt()) { pickFile(REQ_FFU) })
+        root.addView(row1, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = Wp81Theme.dp(this@KernelConsoleActivity, 8)
+        })
+
+        // Action row 2
+        val row2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row2.addView(actionBtn("Boot WP8.1", 0xFFA20025.toInt()) { bootWp81() })
+        row2.addView(actionBtn("Probe EXE", 0xFF6A00FF.toInt()) { pickFile(REQ_PROBE_EXE) })
+        row2.addView(actionBtn("W10M Mode", 0xFF555555.toInt()) {
+            startActivity(Intent(this, MainActivity::class.java))
+        })
+        root.addView(row2, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = Wp81Theme.dp(this@KernelConsoleActivity, 4)
+        })
+
+        missingView = TextView(this).apply {
+            text = "Missing NT 6.3 syscalls: none logged yet"
+            setTextColor(0xFFF0A30A.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            typeface = Typeface.MONOSPACE
+            val p = Wp81Theme.dp(this@KernelConsoleActivity, 8)
+            setPadding(p, p, p, p)
+            background = ColorDrawable(0xFF1A1A1A.toInt())
+        }
+        root.addView(missingView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = Wp81Theme.dp(this@KernelConsoleActivity, 8)
+        })
+
+        logView = TextView(this).apply {
+            text = "Ready. Tap 'Run Self-Test' to verify Thumb-2 Dynarmic execution + NT 6.3 syscalls.\n"
+            setTextColor(0xFFDCE7FF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+            typeface = Typeface.MONOSPACE
+            val p = Wp81Theme.dp(this@KernelConsoleActivity, 10)
+            setPadding(p, p, p, p)
+        }
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(0xFF0B0E14.toInt())
+            addView(logView)
+        }
+        root.addView(scroll, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f).apply {
+            topMargin = Wp81Theme.dp(this@KernelConsoleActivity, 8)
+        })
+
+        val row3 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row3.addView(actionBtn("Copy Log", 0xFF333333.toInt()) {
+            getSystemService(ClipboardManager::class.java)
+                ?.setPrimaryClip(ClipData.newPlainText("WP8.1 Kernel Log", logBuf.toString()))
+            Toast.makeText(this, "Kernel log copied", Toast.LENGTH_SHORT).show()
+        })
+        row3.addView(actionBtn("Clear", 0xFF333333.toInt()) {
+            logBuf.setLength(0)
+            missingMap.clear()
+            logView.text = ""
+            missingView.text = "Missing NT 6.3 syscalls: none logged yet"
+        })
+        root.addView(row3, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = Wp81Theme.dp(this@KernelConsoleActivity, 6)
+        })
+
+        setContentView(root)
+    }
+
+    private fun actionBtn(label: String, color: Int, onClick: () -> Unit): Button = Button(this).apply {
+        text = label
+        setTextColor(Color.WHITE)
+        isAllCaps = false
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+        background = ColorDrawable(color)
+        layoutParams = LinearLayout.LayoutParams(0, Wp81Theme.dp(this@KernelConsoleActivity, 42), 1f).apply {
+            setMargins(Wp81Theme.dp(this@KernelConsoleActivity, 2), 0, Wp81Theme.dp(this@KernelConsoleActivity, 2), 0)
+        }
+        setOnClickListener {
+            Wp81Sounds.tileTap(this@KernelConsoleActivity)
+            onClick()
+        }
+    }
+
+    private fun driveDir(): File = File(filesDir, "windows").apply { mkdirs() }
+    private fun binPath(name: String): String = File(applicationInfo.nativeLibraryDir, name).absolutePath
+
+    private fun detectDriveSummary(): String {
+        val ntdll = File(driveDir(), "Windows/System32/ntdll.dll")
+        val smss = File(driveDir(), "Windows/System32/smss.exe")
+        return when {
+            ntdll.isFile && smss.isFile -> "MainOS present · ntdll.dll & smss.exe found"
+            ntdll.isFile -> "MainOS partial · ntdll.dll found"
+            else -> "No WP8.1 MainOS extracted yet · Tap 'Import .FFU' or 'Run Self-Test'"
+        }
+    }
+
+    private fun appendLog(line: String) {
+        logBuf.append(line).append('\n')
+        if (line.contains("[wp81-missing]")) {
+            val match = Regex("name=([^ ]+)").find(line)?.groupValues?.get(1) ?: "unknown"
+            missingMap[match] = (missingMap[match] ?: 0) + 1
+        }
+        runOnUiThread {
+            logView.text = logBuf.toString()
+            if (missingMap.isNotEmpty()) {
+                missingView.text = "Missing NT 6.3 syscalls (${missingMap.size}): " +
+                    missingMap.entries.joinToString(", ") { "${it.key}×${it.value}" }
+            }
+        }
+    }
+
+    private fun runBinary(args: List<String>, onDone: (Int, String) -> Unit = { _, _ -> }) {
+        pool.execute {
+            val out = StringBuilder()
+            val code = runCatching {
+                val pb = ProcessBuilder(args).redirectErrorStream(true)
+                val p = pb.start()
+                BufferedReader(InputStreamReader(p.inputStream)).use { br ->
+                    while (true) {
+                        val line = br.readLine() ?: break
+                        out.append(line).append('\n')
+                        appendLog(line)
+                    }
+                }
+                p.waitFor()
+            }.getOrElse { e ->
+                appendLog("ERROR: ${e.message}")
+                -1
+            }
+            runOnUiThread {
+                statusView.text = detectDriveSummary()
+                onDone(code, out.toString())
+            }
+        }
+    }
+
+    private fun runSelfTest() {
+        val kernel = binPath("libpocketnt.so")
+        appendLog("==> Running: $kernel --wp81-selftest")
+        statusView.text = "Running Phase 1 Thumb-2 ARMNT self-test…"
+        runBinary(listOf(kernel, "--wp81-selftest")) { code, out ->
+            val jsonLine = out.lines().lastOrNull { it.trim().startsWith("{") }
+            if (jsonLine != null) {
+                runCatching {
+                    val obj = JSONObject(jsonLine)
+                    val ok = obj.optString("status") == "pass"
+                    statusView.text = if (ok) {
+                        "PASS · NT ${obj.optString("nt_version")} · TEB32=${obj.optString("teb32")} · ${obj.optInt("syscalls")} syscalls"
+                    } else {
+                        "FAIL · exit=$code · faults=${obj.optInt("faults")}"
+                    }
+                    statusView.setBackgroundColor(if (ok) 0xFF008A00.toInt() else 0xFFA20025.toInt())
+                }
+            } else {
+                statusView.text = "Self-test ended with code $code"
+            }
+        }
+    }
+
+    private fun bootWp81() {
+        val kernel = binPath("libpocketnt.so")
+        val root = driveDir().absolutePath
+        appendLog("==> Booting WP8.1: $kernel --root $root --wp81-boot")
+        runBinary(listOf(kernel, "--root", root, "--wp81-boot"))
+    }
+
+    private fun pickFile(req: Int) {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "*/*"
+        }
+        startActivityForResult(intent, req)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (resultCode != RESULT_OK) return
+        val uri: Uri = data?.data ?: return
+        when (requestCode) {
+            REQ_FFU -> importAndExtractFfu(uri)
+            REQ_PROBE_EXE -> probeExe(uri)
+        }
+    }
+
+    private fun copyUriToCache(uri: Uri, targetName: String): File? {
+        val dst = File(cacheDir, targetName)
+        return runCatching {
+            contentResolver.openInputStream(uri)?.use { input ->
+                dst.outputStream().use { output -> input.copyTo(output) }
+            }
+            dst
+        }.getOrNull()
+    }
+
+    private fun importAndExtractFfu(uri: Uri) {
+        statusView.text = "Copying .ffu to workspace cache…"
+        pool.execute {
+            val ffuFile = copyUriToCache(uri, "import.ffu")
+            if (ffuFile == null) {
+                appendLog("ERROR: Failed to read selected .ffu URI")
+                return@execute
+            }
+            val tool = binPath("libwp81ffu.so")
+            appendLog("==> Inspecting FFU: $tool inspect ${ffuFile.name} --json")
+            runBinary(listOf(tool, "inspect", ffuFile.absolutePath, "--json")) { code, _ ->
+                if (code == 0) {
+                    val outDir = File(filesDir, "windows_wp81").apply { mkdirs() }
+                    appendLog("==> Extracting MainOS -> ${outDir.absolutePath}")
+                    runBinary(listOf(tool, "extract", ffuFile.absolutePath, outDir.absolutePath, "--partition", "MainOS"))
+                }
+            }
+        }
+    }
+
+    private fun probeExe(uri: Uri) {
+        pool.execute {
+            val exe = copyUriToCache(uri, "probe.exe") ?: return@execute
+            val kernel = binPath("libpocketnt.so")
+            val root = File(filesDir, "windows_wp81").takeIf { it.isDirectory } ?: driveDir()
+            appendLog("==> Probing ARM32 EXE: ${exe.name}")
+            runBinary(listOf(kernel, "--root", root.absolutePath, "--wp81-probe", exe.absolutePath))
+        }
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        pool.shutdownNow()
+    }
+}

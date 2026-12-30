@@ -9,15 +9,13 @@ plugins {
 val top: File = rootDir.parentFile
 providers.gradleProperty("w10m.build").orNull?.let { layout.buildDirectory = top.resolve(it) }
 
-val appVersion = providers.gradleProperty("w10m.versionName").getOrElse("0.7.10-beta1")
+val appVersion = providers.gradleProperty("w10m.versionName").getOrElse("0.1.0-wp81")
 // A release has a higher one than its betas, or the app would not offer it to those who have a beta.
-val appVersionCode = providers.gradleProperty("w10m.versionCode").map(String::toInt).getOrElse(21)
-// GitHub Release hosting the matching windows.w10p image and app self-updates for this APK.
-// Bump w10m.imageTag (or the default below) when a release ships a new windows.w10p;
-// keep it pinned to the previous tag for APK/kernel/overlay-only updates so users do not re-download unchanged images.
+val appVersionCode = providers.gradleProperty("w10m.versionCode").map(String::toInt).getOrElse(1)
+// GitHub Release hosting the matching image and app self-updates for this APK.
 val imageRepo = providers.gradleProperty("w10m.imageRepo").getOrElse("WindySha/WinDroid")
 val updateRepo = providers.gradleProperty("w10m.updateRepo").getOrElse(imageRepo)
-val imageTag = providers.gradleProperty("w10m.imageTag").getOrElse("v${appVersion.substringBefore('-')}")
+val imageTag = providers.gradleProperty("w10m.imageTag").getOrElse("v0.7.10")
 val imageAsset = providers.gradleProperty("w10m.imageAsset").getOrElse("windows.w10p")
 
 val compileSdkVer = providers.gradleProperty("w10m.compileSdk").map(String::toInt).getOrElse(36)
@@ -32,7 +30,7 @@ android {
     ndkVersion = ndkVer // the compiler and linker of the crates, and to strip the executables
 
     defaultConfig {
-        applicationId = "run.w10m.app"
+        applicationId = "tech.rtmhd.windroid81"
         minSdk = 31
         // Not 28, which would allow execve() and execmod for files of the app: see docs/research/05-app-packaging.md.
         targetSdk = minOf(36, compileSdkVer)
@@ -61,7 +59,7 @@ android {
         }
     }
     // The unpacker reads the pack inside of the APK, which works only when it is stored as it is.
-    androidResources { noCompress += "w10p" }
+    androidResources { noCompress += listOf("w10p", "wp81p", "ffu") }
     // Executables run from nativeLibraryDir, so they must be there as files.
     packaging { jniLibs { useLegacyPackaging = true } }
     lint { checkReleaseBuilds = false }
@@ -81,6 +79,7 @@ kotlin {
 abstract class Cargo @Inject constructor(private val exec: ExecOperations) : DefaultTask() {
     @get:Internal abstract val crate: DirectoryProperty
     @get:Internal abstract val ndk: DirectoryProperty
+    @get:Input @get:Optional abstract val locked: Property<Boolean>
 
     @TaskAction
     fun run() {
@@ -98,7 +97,10 @@ abstract class Cargo @Inject constructor(private val exec: ExecOperations) : Def
         val ar = tools.resolve(if (isWin) "llvm-ar.exe" else "llvm-ar").path
         exec.exec {
             workingDir = crate.get().asFile
-            commandLine(cargo.path, "build", "--release", "--locked", "--target", "aarch64-linux-android")
+            val args = mutableListOf(cargo.path, "build", "--release")
+            if (locked.getOrElse(true)) args += "--locked"
+            args += listOf("--target", "aarch64-linux-android")
+            commandLine(args)
             // Before what ~/.cargo/config.toml says, so that every computer builds the same. 31 is minSdk.
             environment("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", clang)
             environment("CC_aarch64_linux_android", clang)
@@ -232,10 +234,16 @@ val sound = tasks.register<Cargo>("sound") {
     crate = top.resolve("crates/w10m-sound")
     ndk = compiler
 }
+val ffuUnpacker = tasks.register<Cargo>("ffuUnpacker") {
+    crate = top.resolve("crates/wp81-ffu")
+    ndk = compiler
+    locked = false
+}
 val executables = tasks.register<Executables>("executables") {
-    dependsOn(unpacker, screen, camera, sound)
+    dependsOn(unpacker, screen, camera, sound, ffuUnpacker)
     val kernel = top.resolve(providers.gradleProperty("w10m.kernel").get())
     files.from(top.resolve("crates/w10m-pack/target/aarch64-linux-android/release/w10m-pack"))
+    files.from(top.resolve("crates/wp81-ffu/target/aarch64-linux-android/release/wp81-ffu"))
     files.from(top.resolve("crates/w10m-screen/target/aarch64-linux-android/release/libw10mscreen.so"))
     files.from(top.resolve("crates/w10m-camera/target/aarch64-linux-android/release/libw10mcamera.so"))
     files.from(top.resolve("crates/w10m-sound/target/aarch64-linux-android/release/libw10msound.so"))

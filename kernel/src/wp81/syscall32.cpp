@@ -1,0 +1,442 @@
+// Thumb-2 ARMNT (WP8.1 NT 6.3) syscall stub scanner and 32->64 syscall dispatcher.
+#include "wp81.hpp"
+
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+
+#include "../image.hpp"
+#include "../log.hpp"
+#include "../syscall.hpp"
+#include "../vm.hpp"
+
+namespace pn::wp81 {
+
+namespace {
+
+std::atomic<bool> g_active{false};
+std::atomic<u64> g_total_syscalls{0};
+
+struct Slot32 {
+    const char* name = nullptr;
+    Handler fn = nullptr;
+    std::atomic<u64> hits{0};
+    std::atomic<bool> missing_logged{false};
+};
+
+Slot32 g_table[0x4000];
+std::deque<std::string> g_names;
+std::mutex g_table_mu;
+
+bool is_valid_mem32(u32 addr, u32 len) {
+    if (addr == 0 || addr >= kWp81MaxUserAddress) return false;
+    if (static_cast<u64>(addr) + len > kWp81MaxUserAddress) return false;
+    return AddressSpace::get().readable(addr, len);
+}
+
+bool is_writable_mem32(u32 addr, u32 len) {
+    if (addr == 0 || addr >= kWp81MaxUserAddress) return false;
+    if (static_cast<u64>(addr) + len > kWp81MaxUserAddress) return false;
+    return AddressSpace::get().writable(addr, len);
+}
+
+u32 read_u32(u32 addr) {
+    u32 v = 0;
+    if (is_valid_mem32(addr, 4)) std::memcpy(&v, reinterpret_cast<const void*>(static_cast<uintptr_t>(addr)), 4);
+    return v;
+}
+
+void write_u32(u32 addr, u32 v) {
+    if (is_writable_mem32(addr, 4)) std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(addr)), &v, 4);
+}
+
+u64 stack_arg32(u32 sp, int idx) {
+    // On ARM32 AAPCS, args 0..3 are in r0..r3, args 4+ are on the stack at [sp + (idx-4)*4].
+    if (idx < 4) return 0;
+    u32 addr = sp + static_cast<u32>((idx - 4) * 4);
+    return read_u32(addr);
+}
+
+u32 arg32(const u32* r, u32 sp, int idx) {
+    return idx < 4 ? r[idx] : static_cast<u32>(stack_arg32(sp, idx));
+}
+
+// Decodes Thumb-2 MOV.W r12, #imm / MOVW r12, #imm16 followed within 1..4 instructions by SVC #1 or UDF #0xF8.
+bool decode_thumb2_syscall_stub(u64 addr, u32& ssn_out) {
+    const u64 p = addr & ~1ULL;
+    if (p < 0x10000 || p >= kWp81MaxUserAddress) return false;
+    if (!AddressSpace::get().readable(p, 16)) return false;
+
+    u32 cur = 0;
+    bool have_ssn = false;
+    u64 scan = p;
+    for (int step = 0; step < 5; ++step) {
+        u16 hw1 = 0;
+        std::memcpy(&hw1, reinterpret_cast<const void*>(static_cast<uintptr_t>(scan)), 2);
+
+        // 16-bit Thumb instructions
+        if ((hw1 >> 11) < 0x1D) {
+            if (hw1 == 0xDF01 || hw1 == 0xDEF8) {  // SVC #1 or UDF #0xF8
+                if (have_ssn) {
+                    ssn_out = cur;
+                    return true;
+                }
+                return false;
+            }
+            if ((hw1 & 0xFF00) == 0xDF00 && (hw1 & 0xFF) != 0) {
+                // Alternate SVC #imm (sometimes used directly)
+                if (have_ssn) {
+                    ssn_out = cur;
+                    return true;
+                }
+            }
+            scan += 2;
+            continue;
+        }
+
+        // 32-bit Thumb-2 instructions
+        u16 hw2 = 0;
+        if (!AddressSpace::get().readable(scan + 2, 2)) return false;
+        std::memcpy(&hw2, reinterpret_cast<const void*>(static_cast<uintptr_t>(scan + 2)), 2);
+
+        // MOVW Rd, #imm16 (T3): 1111 0 i 10 0100 imm4 | 0 imm3 Rd imm8
+        if ((hw1 & 0xFBF0) == 0xF240 && (hw2 & 0x8F00) == 0x0C00) {
+            const u32 i = (hw1 >> 10) & 1;
+            const u32 imm4 = hw1 & 0xF;
+            const u32 imm3 = (hw2 >> 12) & 0x7;
+            const u32 imm8 = hw2 & 0xFF;
+            cur = (imm4 << 12) | (i << 11) | (imm3 << 8) | imm8;
+            have_ssn = true;
+        } else if ((hw1 & 0xFBFF) == 0xF04F && (hw2 & 0x8F00) == 0x0C00) {
+            // MOV.W r12, #imm (T2): 1111 0 i 00 0100 1111 | 0 imm3 1100 imm8
+            const u32 i = (hw1 >> 10) & 1;
+            const u32 imm3 = (hw2 >> 12) & 0x7;
+            const u32 imm8 = hw2 & 0xFF;
+            const u32 imm12 = (i << 11) | (imm3 << 8) | imm8;
+            if ((imm12 & 0xF00) == 0) {
+                cur = imm8;
+                have_ssn = true;
+            } else {
+                const u32 rot = (imm12 >> 7) & 0x1F;
+                const u32 base = 0x80u | (imm12 & 0x7Fu);
+                cur = (base >> rot) | (base << (32 - rot));
+                have_ssn = true;
+            }
+        } else if ((hw1 & 0xFBF0) == 0xF44F && (hw2 & 0x8F00) == 0x0C00) {
+            // MOV.W r12, #modified_imm (T2 alt mask)
+            const u32 i = (hw1 >> 10) & 1;
+            const u32 imm3 = (hw2 >> 12) & 0x7;
+            const u32 imm8 = hw2 & 0xFF;
+            const u32 imm12 = (i << 11) | (imm3 << 8) | imm8;
+            const u32 rot = (imm12 >> 7) & 0x1F;
+            const u32 base = 0x80u | (imm12 & 0x7Fu);
+            cur = rot ? ((base >> rot) | (base << (32 - rot))) : imm8;
+            have_ssn = true;
+        }
+        scan += 4;
+    }
+    return false;
+}
+
+// Direct NT 6.3 32-bit Phase 1-2 syscall implementations that operate cleanly even in standalone
+// bring-up / --wp81-selftest mode without requiring a 64-bit ntdll.dll context.
+u64 now_qpc_100ns() {
+    timespec ts{};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return static_cast<u64>(ts.tv_sec) * 10'000'000ull + static_cast<u64>(ts.tv_nsec) / 100ull;
+}
+
+NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, bool& handled) {
+    handled = true;
+
+    if (std::strcmp(name, "NtQueryPerformanceCounter") == 0) {
+        const u32 counter_ptr = arg32(r, sp, 0);
+        const u32 freq_ptr = arg32(r, sp, 1);
+        if (!is_writable_mem32(counter_ptr, 8)) return st::ACCESS_VIOLATION;
+        const u64 qpc = now_qpc_100ns();
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(counter_ptr)), &qpc, 8);
+        if (freq_ptr) {
+            if (!is_writable_mem32(freq_ptr, 8)) return st::ACCESS_VIOLATION;
+            const u64 freq = 10'000'000ull;
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(freq_ptr)), &freq, 8);
+        }
+        return st::SUCCESS;
+    }
+
+    if (std::strcmp(name, "NtAllocateVirtualMemory") == 0) {
+        const u32 base_ptr = arg32(r, sp, 1);
+        const u32 size_ptr = arg32(r, sp, 3);
+        const u32 alloc_type = arg32(r, sp, 4);
+        const u32 prot = arg32(r, sp, 5);
+        if (!is_writable_mem32(base_ptr, 4) || !is_writable_mem32(size_ptr, 4)) return st::ACCESS_VIOLATION;
+        u64 base = read_u32(base_ptr);
+        u64 size = read_u32(size_ptr);
+        if (size == 0) return st::INVALID_PARAMETER;
+        VmPlacement where{};
+        where.highest = kWp81MaxUserAddress - 1;
+        NTSTATUS s = AddressSpace::get().allocate(base, size, alloc_type, prot, where);
+        if (nt_success(s)) {
+            write_u32(base_ptr, static_cast<u32>(base));
+            write_u32(size_ptr, static_cast<u32>(size));
+        }
+        return s;
+    }
+
+    if (std::strcmp(name, "NtFreeVirtualMemory") == 0) {
+        const u32 base_ptr = arg32(r, sp, 1);
+        const u32 size_ptr = arg32(r, sp, 2);
+        const u32 free_type = arg32(r, sp, 3);
+        if (!is_writable_mem32(base_ptr, 4) || !is_writable_mem32(size_ptr, 4)) return st::ACCESS_VIOLATION;
+        u64 base = read_u32(base_ptr);
+        u64 size = read_u32(size_ptr);
+        NTSTATUS s = AddressSpace::get().free(base, size, free_type);
+        if (nt_success(s)) {
+            write_u32(base_ptr, static_cast<u32>(base));
+            write_u32(size_ptr, static_cast<u32>(size));
+        }
+        return s;
+    }
+
+    if (std::strcmp(name, "NtProtectVirtualMemory") == 0) {
+        const u32 base_ptr = arg32(r, sp, 1);
+        const u32 size_ptr = arg32(r, sp, 2);
+        const u32 new_prot = arg32(r, sp, 3);
+        const u32 old_ptr = arg32(r, sp, 4);
+        if (!is_writable_mem32(base_ptr, 4) || !is_writable_mem32(size_ptr, 4)) return st::ACCESS_VIOLATION;
+        u64 base = read_u32(base_ptr);
+        u64 size = read_u32(size_ptr);
+        u32 old_prot = 0;
+        NTSTATUS s = AddressSpace::get().protect(base, size, new_prot, old_prot);
+        if (nt_success(s)) {
+            write_u32(base_ptr, static_cast<u32>(base));
+            write_u32(size_ptr, static_cast<u32>(size));
+            if (old_ptr && is_writable_mem32(old_ptr, 4)) write_u32(old_ptr, old_prot);
+        }
+        return s;
+    }
+
+    if (std::strcmp(name, "NtQueryVirtualMemory") == 0) {
+        const u32 addr = arg32(r, sp, 1);
+        const u32 cls = arg32(r, sp, 2);
+        const u32 buf = arg32(r, sp, 3);
+        const u32 len = arg32(r, sp, 4);
+        const u32 ret_ptr = arg32(r, sp, 5);
+        if (cls != 0) return st::INVALID_INFO_CLASS;
+        struct MemInfo32 {
+            u32 BaseAddress;
+            u32 AllocationBase;
+            u32 AllocationProtect;
+            u32 RegionSize;
+            u32 State;
+            u32 Protect;
+            u32 Type;
+        };
+        if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, sizeof(MemInfo32));
+        if (len < sizeof(MemInfo32) || !is_writable_mem32(buf, sizeof(MemInfo32))) return st::INFO_LENGTH_MISMATCH;
+        MemInfo mi{};
+        if (!AddressSpace::get().query(addr, mi)) return st::INVALID_ADDRESS;
+        MemInfo32 m32{
+            static_cast<u32>(mi.BaseAddress),
+            static_cast<u32>(mi.AllocationBase),
+            mi.AllocationProtect,
+            static_cast<u32>(mi.RegionSize),
+            mi.State,
+            mi.Protect,
+            mi.Type,
+        };
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &m32, sizeof(m32));
+        return st::SUCCESS;
+    }
+
+    if (std::strcmp(name, "NtFlushInstructionCache") == 0) {
+        return st::SUCCESS;
+    }
+
+    if (std::strcmp(name, "NtDelayExecution") == 0) {
+        const u32 interval_ptr = arg32(r, sp, 1);
+        if (interval_ptr && is_valid_mem32(interval_ptr, 8)) {
+            i64 iv = 0;
+            std::memcpy(&iv, reinterpret_cast<const void*>(static_cast<uintptr_t>(interval_ptr)), 8);
+            if (iv < 0) {
+                const u64 us = static_cast<u64>(-iv) / 10ull;
+                usleep(static_cast<useconds_t>(std::min<u64>(us, 500'000ull)));
+            }
+        }
+        return st::SUCCESS;
+    }
+
+    if (std::strcmp(name, "NtTerminateProcess") == 0 || std::strcmp(name, "NtTerminateThread") == 0) {
+        st.terminated = true;
+        st.exit_status = arg32(r, sp, 1);
+        PN_INFO("[wp81] %s(status=0x%08x)", name, st.exit_status);
+        return st::SUCCESS;
+    }
+
+    if (std::strcmp(name, "NtQuerySystemInformation") == 0) {
+        const u32 cls = arg32(r, sp, 0);
+        const u32 buf = arg32(r, sp, 1);
+        const u32 len = arg32(r, sp, 2);
+        const u32 ret_ptr = arg32(r, sp, 3);
+        if (cls == 0) {  // SystemBasicInformation (32-bit, 0x2C bytes)
+            struct SysBasic32 {
+                u32 Reserved;
+                u32 TimerResolution;
+                u32 PageSize;
+                u32 NumberOfPhysicalPages;
+                u32 LowestPhysicalPageNumber;
+                u32 HighestPhysicalPageNumber;
+                u32 AllocationGranularity;
+                u32 MinimumUserModeAddress;
+                u32 MaximumUserModeAddress;
+                u32 ActiveProcessorsAffinityMask;
+                u8 NumberOfProcessors;
+                u8 Pad[3];
+            };
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, sizeof(SysBasic32));
+            if (len < sizeof(SysBasic32) || !is_writable_mem32(buf, sizeof(SysBasic32))) return st::INFO_LENGTH_MISMATCH;
+            SysBasic32 info{};
+            info.TimerResolution = 156250;
+            info.PageSize = 4096;
+            info.NumberOfPhysicalPages = 512 * 1024;  // 2 GB
+            info.LowestPhysicalPageNumber = 1;
+            info.HighestPhysicalPageNumber = 512 * 1024;
+            info.AllocationGranularity = 65536;
+            info.MinimumUserModeAddress = 0x10000;
+            info.MaximumUserModeAddress = kWp81MaxUserAddress - 1;
+            info.ActiveProcessorsAffinityMask = 1;
+            info.NumberOfProcessors = 1;
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &info, sizeof(info));
+            return st::SUCCESS;
+        }
+        return st::INVALID_INFO_CLASS;
+    }
+
+    if (std::strcmp(name, "NtQueryInformationProcess") == 0) {
+        const u32 cls = arg32(r, sp, 1);
+        const u32 buf = arg32(r, sp, 2);
+        const u32 len = arg32(r, sp, 3);
+        const u32 ret_ptr = arg32(r, sp, 4);
+        if (cls == 0 && len >= 24 && is_writable_mem32(buf, 24)) {  // ProcessBasicInformation32
+            u32 pbi[6] = {0, st.peb32, 1, 0, static_cast<u32>(getpid()), 4};
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), pbi, sizeof(pbi));
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 24);
+            return st::SUCCESS;
+        }
+        if (cls == 0x1A && len >= 4 && is_writable_mem32(buf, 4)) {  // ProcessWow64Information = 0 on native ARM32
+            write_u32(buf, 0);
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 4);
+            return st::SUCCESS;
+        }
+        if (cls == 0x07 && len >= 4 && is_writable_mem32(buf, 4)) {  // ProcessDebugPort = 0
+            write_u32(buf, 0);
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 4);
+            return st::SUCCESS;
+        }
+        return st::INVALID_INFO_CLASS;
+    }
+
+    if (std::strcmp(name, "NtClose") == 0) {
+        return st::SUCCESS;
+    }
+
+    handled = false;
+    return st::NOT_IMPLEMENTED;
+}
+
+}  // namespace
+
+bool active() { return g_active.load(std::memory_order_relaxed); }
+void set_active(bool on) { g_active.store(on, std::memory_order_relaxed); }
+
+void bind_manual_syscall32(u32 ssn, const char* name) {
+    if (ssn >= 0x4000 || !name) return;
+    std::lock_guard<std::mutex> lk(g_table_mu);
+    g_names.emplace_back(name);
+    g_table[ssn].name = g_names.back().c_str();
+    g_table[ssn].fn = find_syscall_handler(name);
+}
+
+int bind_syscalls_arm32(u64 image_base, const char* image_name) {
+    std::lock_guard<std::mutex> lk(g_table_mu);
+    int total = 0;
+    int bound = 0;
+    pe_exports(image_base, [&](const char* name, u64 va) {
+        if (!name || (name[0] != 'N' || name[1] != 't')) return;
+        u32 ssn = 0;
+        if (!decode_thumb2_syscall_stub(va, ssn)) return;
+        if (ssn >= 0x4000) return;
+        ++total;
+        g_names.emplace_back(name);
+        g_table[ssn].name = g_names.back().c_str();
+        Handler h = find_syscall_handler(name);
+        g_table[ssn].fn = h;
+        if (h) ++bound;
+    });
+    PN_INFO("[wp81] %s: scanned %d ARM32 Thumb-2 syscall stubs (%d mapped to PocketNT handlers)", image_name, total, bound);
+    return total;
+}
+
+const char* syscall32_name(u32 ssn) {
+    return (ssn < 0x4000 && g_table[ssn].name) ? g_table[ssn].name : "unknown";
+}
+
+u64 syscall32_count() { return g_total_syscalls.load(std::memory_order_relaxed); }
+
+u32 missing_syscall32_count() {
+    u32 missing = 0;
+    for (u32 i = 0; i < 0x4000; ++i) {
+        if (g_table[i].missing_logged.load(std::memory_order_relaxed)) ++missing;
+    }
+    return missing;
+}
+
+void dump_syscall32_summary() {
+    struct Entry { u32 ssn; const char* name; u64 hits; bool missing; };
+    std::vector<Entry> seen;
+    for (u32 i = 0; i < 0x4000; ++i) {
+        u64 h = g_table[i].hits.load(std::memory_order_relaxed);
+        if (h > 0) seen.push_back({i, g_table[i].name ? g_table[i].name : "?", h, g_table[i].missing_logged.load(std::memory_order_relaxed)});
+    }
+    std::sort(seen.begin(), seen.end(), [](const Entry& a, const Entry& b) { return a.hits > b.hits; });
+    PN_INFO("[wp81] syscall summary: %llu total, %zu distinct, %u missing",
+            static_cast<unsigned long long>(g_total_syscalls.load()), seen.size(), missing_syscall32_count());
+    for (size_t i = 0; i < std::min<size_t>(seen.size(), 40); ++i) {
+        PN_INFO("  ssn=0x%04x %-36s hits=%llu%s", seen[i].ssn, seen[i].name,
+                static_cast<unsigned long long>(seen[i].hits), seen[i].missing ? " [MISSING]" : "");
+    }
+}
+
+u32 dispatch_syscall32(u32 ssn, u32* r, u32 sp, Arm32State& st) {
+    g_total_syscalls.fetch_add(1, std::memory_order_relaxed);
+    ++st.syscalls;
+    if (ssn >= 0x4000) {
+        PN_INFO("[wp81-missing] ssn=0x%04x name=out-of-range lr=0x%08x", ssn, st.lr_at_syscall);
+        return st::INVALID_SYSTEM_SERVICE;
+    }
+    Slot32& slot = g_table[ssn];
+    slot.hits.fetch_add(1, std::memory_order_relaxed);
+    const char* name = slot.name ? slot.name : "unknown";
+
+    if (slot.name) {
+        bool handled = false;
+        NTSTATUS s = handle_known_wp81(slot.name, r, sp, st, handled);
+        if (handled) return s;
+    }
+
+    if (!slot.missing_logged.exchange(true)) {
+        PN_INFO("[wp81-missing] ssn=0x%04x name=%s lr=0x%08x r0=%08x r1=%08x r2=%08x r3=%08x",
+                ssn, name, st.lr_at_syscall, r[0], r[1], r[2], r[3]);
+    }
+    return st::NOT_IMPLEMENTED;
+}
+
+}  // namespace pn::wp81

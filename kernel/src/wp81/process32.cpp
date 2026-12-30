@@ -1,0 +1,303 @@
+// WP8.1 ARM32 (NT 6.3, IMAGE_FILE_MACHINE_ARMNT) PE32 loader, relocations, KUSD, and PEB32/TEB32 setup.
+#include "wp81.hpp"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "../fs.hpp"
+#include "../image.hpp"
+#include "../log.hpp"
+#include "../vm.hpp"
+
+namespace pn::wp81 {
+
+namespace {
+
+u32 round_up(u32 v, u32 align) { return (v + align - 1) & ~(align - 1); }
+
+bool pread_all(int fd, void* dst, size_t len, off_t off) {
+    auto* p = static_cast<u8*>(dst);
+    while (len > 0) {
+        ssize_t n = ::pread(fd, p, len, off);
+        if (n <= 0) return false;
+        p += n;
+        len -= static_cast<size_t>(n);
+        off += n;
+    }
+    return true;
+}
+
+// Applies IMAGE_REL_BASED_HIGHLOW (3) and IMAGE_REL_BASED_THUMB_MOV32 (7) relocations.
+void apply_relocations_arm32(u8* base, u32 size_of_image, u32 reloc_rva, u32 reloc_size, i32 delta) {
+    if (!delta || !reloc_rva || !reloc_size) return;
+    if (static_cast<u64>(reloc_rva) + reloc_size > size_of_image) return;
+    u32 off = 0;
+    while (off + 8 <= reloc_size) {
+        u32 page_rva = 0, block_size = 0;
+        std::memcpy(&page_rva, base + reloc_rva + off, 4);
+        std::memcpy(&block_size, base + reloc_rva + off + 4, 4);
+        if (block_size < 8 || off + block_size > reloc_size) break;
+        const u32 count = (block_size - 8) / 2;
+        for (u32 i = 0; i < count; ++i) {
+            u16 entry = 0;
+            std::memcpy(&entry, base + reloc_rva + off + 8 + i * 2, 2);
+            const u16 type = entry >> 12;
+            const u32 target_rva = page_rva + (entry & 0x0FFFu);
+            if (type == 0) continue;  // ABSOLUTE
+            if (type == 3 && target_rva + 4 <= size_of_image) {  // HIGHLOW
+                u32 val = 0;
+                std::memcpy(&val, base + target_rva, 4);
+                val = static_cast<u32>(static_cast<i64>(val) + delta);
+                std::memcpy(base + target_rva, &val, 4);
+            } else if (type == 7 && target_rva + 8 <= size_of_image) {  // THUMB_MOV32 (MOVW + MOVT pair)
+                u16 h0 = 0, h1 = 0, h2 = 0, h3 = 0;
+                std::memcpy(&h0, base + target_rva + 0, 2);
+                std::memcpy(&h1, base + target_rva + 2, 2);
+                std::memcpy(&h2, base + target_rva + 4, 2);
+                std::memcpy(&h3, base + target_rva + 6, 2);
+                auto dec = [](u16 a, u16 b) -> u32 {
+                    return ((u32(a & 0xFu)) << 12) | ((u32(a >> 10) & 1u) << 11) | ((u32(b >> 12) & 7u) << 8) | (b & 0xFFu);
+                };
+                auto enc = [](u16& a, u16& b, u32 imm) {
+                    a = static_cast<u16>((a & 0xFBF0u) | ((imm >> 12) & 0xFu) | (((imm >> 11) & 1u) << 10));
+                    b = static_cast<u16>((b & 0x8F00u) | (((imm >> 8) & 7u) << 12) | (imm & 0xFFu));
+                };
+                const u32 lo = dec(h0, h1);
+                const u32 hi = dec(h2, h3);
+                const u32 full = static_cast<u32>(static_cast<i64>((hi << 16) | lo) + delta);
+                enc(h0, h1, full & 0xFFFFu);
+                enc(h2, h3, (full >> 16) & 0xFFFFu);
+                std::memcpy(base + target_rva + 0, &h0, 2);
+                std::memcpy(base + target_rva + 2, &h1, 2);
+                std::memcpy(base + target_rva + 4, &h2, 2);
+                std::memcpy(base + target_rva + 6, &h3, 2);
+            }
+        }
+        off += block_size;
+    }
+}
+
+u32 write_ustring32(u32 buf_addr, u32 str_addr, const std::u16string& s) {
+    UnicodeString32 us{};
+    us.Length = static_cast<u16>(s.size() * 2);
+    us.MaximumLength = static_cast<u16>((s.size() + 1) * 2);
+    us.Buffer = str_addr;
+    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf_addr)), &us, sizeof(us));
+    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(str_addr)), s.data(), s.size() * 2);
+    u16 nul = 0;
+    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(str_addr + static_cast<u32>(s.size() * 2))), &nul, 2);
+    return us.MaximumLength;
+}
+
+}  // namespace
+
+RootInfo detect_root(const std::string& root_dir) {
+    RootInfo info{};
+    const std::string candidates[] = {
+        root_dir + "/Windows/System32/ntdll.dll",
+        root_dir + "/windows/system32/ntdll.dll",
+        root_dir + "/Windows/system32/ntdll.dll",
+    };
+    int fd = -1;
+    for (const auto& path : candidates) {
+        fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            info.ntdll_path = path;
+            break;
+        }
+    }
+    if (fd < 0) return info;
+
+    ImageInfo img{};
+    NTSTATUS s = read_image_info(fd, img);
+    ::close(fd);
+    if (!nt_success(s)) return info;
+
+    info.machine = img.machine;
+    info.os_major = img.os_major;
+    info.os_minor = img.os_minor;
+    info.build = pe_build_number(info.ntdll_path);
+    if (img.machine == IMAGE_FILE_MACHINE_ARMNT && img.os_major == 6 && img.os_minor == 3) {
+        info.is_wp81 = true;
+    } else if (img.machine == IMAGE_FILE_MACHINE_ARMNT && info.build >= 9600 && info.build < 10240) {
+        info.is_wp81 = true;
+    }
+    return info;
+}
+
+NTSTATUS alloc_guest32(u32& base, u32 size, u32 prot) {
+    u64 b = base;
+    u64 sz = round_up(size, 4096u);
+    VmPlacement where{};
+    where.highest = kWp81MaxUserAddress - 1;
+    NTSTATUS s = AddressSpace::get().allocate(b, sz, MEM_RESERVE | MEM_COMMIT, prot, where);
+    if (nt_success(s)) base = static_cast<u32>(b);
+    return s;
+}
+
+NTSTATUS setup_wp81_kusd(u32 build) {
+    u64 base = kKusdAddress;
+    u64 sz = 4096;
+    VmPlacement where{};
+    where.highest = kWp81MaxUserAddress - 1;
+    MemInfo mi{};
+    if (!AddressSpace::get().query(kKusdAddress, mi) || mi.State != MEM_COMMIT) {
+        NTSTATUS s = AddressSpace::get().allocate(base, sz, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, where);
+        if (!nt_success(s)) return s;
+    }
+    auto* kusd = reinterpret_cast<u8*>(static_cast<uintptr_t>(kKusdAddress));
+    std::memset(kusd, 0, 4096);
+
+    auto put32 = [&](u32 off, u32 v) { std::memcpy(kusd + off, &v, 4); };
+    auto put16 = [&](u32 off, u16 v) { std::memcpy(kusd + off, &v, 2); };
+    auto put64 = [&](u32 off, u64 v) { std::memcpy(kusd + off, &v, 8); };
+
+    put32(0x004, 0x0FA00000u);  // TickCountMultiplier (15.625ms)
+    put16(0x02C, IMAGE_FILE_MACHINE_ARMNT);  // ImageNumberLow
+    put16(0x02E, IMAGE_FILE_MACHINE_ARMNT);  // ImageNumberHigh
+    const std::u16string root = u"C:\\Windows";
+    std::memcpy(kusd + 0x030, root.data(), root.size() * 2);
+    put32(0x260, build ? build : kDefaultBuild);  // NtBuildNumber
+    put32(0x264, 1u);   // NtProductWinNt
+    kusd[0x268] = 1u;   // ProductTypeIsValid
+    put16(0x26A, 5u);   // PROCESSOR_ARCHITECTURE_ARM
+    put32(0x26C, kNtMajorWp81);  // NtMajorVersion = 6
+    put32(0x270, kNtMinorWp81);  // NtMinorVersion = 3
+    // ProcessorFeatures: floating point, ARM vFP32, NEON, ARMv7 divide
+    kusd[0x274 + 18] = 1;  // PF_ARM_VFP_32_REGISTERS_AVAILABLE
+    kusd[0x274 + 19] = 1;  // PF_ARM_NEON_INSTRUCTIONS_AVAILABLE
+    kusd[0x274 + 24] = 1;  // PF_ARM_DIVIDE_INSTRUCTION_AVAILABLE
+    put32(0x2D0, 0x10010u);  // SuiteMask: Terminal Server (0x10) | PhoneNT (0x10000)
+    put32(0x2D8, 1u);        // ActiveConsoleId
+    put32(0x2E8, 512u * 1024u);  // NumberOfPhysicalPages (2 GB)
+    put64(0x300, 10'000'000ull); // QpcFrequency (10 MHz)
+    put32(0x3C0, 1u);        // ActiveProcessorCount
+    put32(0x3C4, 1u);        // ActiveGroupCount
+    return st::SUCCESS;
+}
+
+NTSTATUS map_pe32_armnt(const std::string& host_path, u32& base_out, ImageInfo& info_out) {
+    int fd = ::open(host_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return st::NO_SUCH_FILE;
+
+    NTSTATUS s = read_image_info(fd, info_out);
+    if (!nt_success(s)) {
+        ::close(fd);
+        return s;
+    }
+    if (info_out.machine != IMAGE_FILE_MACHINE_ARMNT) {
+        ::close(fd);
+        PN_INFO("[wp81] %s is not ARMNT (machine=0x%04x)", host_path.c_str(), info_out.machine);
+        return st::INVALID_IMAGE_FORMAT;
+    }
+
+    const u32 img_size = round_up(info_out.size_of_image, 4096u);
+    u32 base = static_cast<u32>(info_out.image_base);
+    if (base < 0x10000 || static_cast<u64>(base) + img_size > kWp81MaxUserAddress) base = 0;
+
+    s = alloc_guest32(base, img_size, PAGE_EXECUTE_READWRITE);
+    if (!nt_success(s)) {
+        base = 0;
+        s = alloc_guest32(base, img_size, PAGE_EXECUTE_READWRITE);
+    }
+    if (!nt_success(s)) {
+        ::close(fd);
+        return s;
+    }
+
+    auto* dst = reinterpret_cast<u8*>(static_cast<uintptr_t>(base));
+    std::memset(dst, 0, img_size);
+    if (!pread_all(fd, dst, std::min<u32>(info_out.size_of_headers, img_size), 0)) {
+        ::close(fd);
+        return st::IO_DEVICE_ERROR;
+    }
+    for (const auto& sec : info_out.sections) {
+        if (!sec.raw_size || sec.va >= img_size) continue;
+        const u32 to_read = std::min<u32>(sec.raw_size, img_size - sec.va);
+        if (!pread_all(fd, dst + sec.va, to_read, sec.raw_off)) {
+            ::close(fd);
+            return st::IO_DEVICE_ERROR;
+        }
+    }
+    ::close(fd);
+
+    const i32 delta = static_cast<i32>(base) - static_cast<i32>(info_out.image_base);
+    if (delta != 0) {
+        apply_relocations_arm32(dst, img_size, info_out.reloc_rva, info_out.reloc_size, delta);
+    }
+
+    base_out = base;
+    PN_INFO("[wp81] mapped ARMNT PE32 %s at 0x%08x (size=0x%x, entry=0x%08x, delta=%+d)",
+            host_path.c_str(), base, img_size, base + info_out.entry_rva, delta);
+    return st::SUCCESS;
+}
+
+NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
+                          const std::u16string& image_path, const std::u16string& cmdline,
+                          u32& peb_out, u32& teb_out, u32& stack_top_out) {
+    u32 meta_base = 0;
+    NTSTATUS s = alloc_guest32(meta_base, 0x10000, PAGE_READWRITE);
+    if (!nt_success(s)) return s;
+
+    const u32 peb_addr = meta_base;
+    const u32 teb_addr = meta_base + 0x1000;
+    const u32 params_addr = meta_base + 0x2000;
+    const u32 strings_addr = meta_base + 0x3000;
+
+    u32 stack_base = 0;
+    const u32 stack_size = 0x100000;  // 1 MB initial ARM32 stack
+    s = alloc_guest32(stack_base, stack_size, PAGE_READWRITE);
+    if (!nt_success(s)) return s;
+    const u32 stack_top = (stack_base + stack_size - 0x100) & ~7u;
+
+    auto* peb = reinterpret_cast<Peb32*>(static_cast<uintptr_t>(peb_addr));
+    std::memset(peb, 0, sizeof(Peb32));
+    peb->ImageBaseAddress = image_base;
+    peb->ProcessParameters = params_addr;
+    peb->NumberOfProcessors = 1;
+    peb->OSMajorVersion = kNtMajorWp81;
+    peb->OSMinorVersion = kNtMinorWp81;
+    peb->OSBuildNumber = static_cast<u16>(build ? build : kDefaultBuild);
+    peb->OSPlatformId = 2;  // VER_PLATFORM_WIN32_NT
+    peb->ImageSubsystem = img.subsystem;
+    peb->ImageSubsystemMajorVersion = img.subsystem_major;
+    peb->ImageSubsystemMinorVersion = img.subsystem_minor;
+    peb->HeapSegmentReserve = 0x100000;
+    peb->HeapSegmentCommit = 0x2000;
+
+    auto* params = reinterpret_cast<RtlUserProcessParameters32*>(static_cast<uintptr_t>(params_addr));
+    std::memset(params, 0, sizeof(RtlUserProcessParameters32));
+    params->MaximumLength = 0x1000;
+    params->Length = sizeof(RtlUserProcessParameters32);
+    params->Flags = 1;  // RTL_USER_PROCESS_PARAMETERS_NORMALIZED
+
+    u32 sptr = strings_addr;
+    write_ustring32(params_addr + offsetof(RtlUserProcessParameters32, ImagePathName), sptr, image_path);
+    sptr += static_cast<u32>((image_path.size() + 2) * 2);
+    write_ustring32(params_addr + offsetof(RtlUserProcessParameters32, CommandLine), sptr, cmdline);
+
+    auto* teb = reinterpret_cast<Teb32*>(static_cast<uintptr_t>(teb_addr));
+    std::memset(teb, 0, sizeof(Teb32));
+    teb->ExceptionList = 0xFFFFFFFFu;
+    teb->StackBase = stack_base + stack_size;
+    teb->StackLimit = stack_base;
+    teb->Self = teb_addr;
+    teb->ClientId.UniqueProcess = static_cast<u32>(getpid());
+    teb->ClientId.UniqueThread = static_cast<u32>(gettid());
+    teb->ProcessEnvironmentBlock = peb_addr;
+    teb->CurrentLocale = 0x0409u;  // en-US
+
+    peb_out = peb_addr;
+    teb_out = teb_addr;
+    stack_top_out = stack_top;
+    return st::SUCCESS;
+}
+
+}  // namespace pn::wp81

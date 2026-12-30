@@ -22,6 +22,7 @@ struct SyscallRegistration {
 void bind_syscalls(u64 image_base, const char* image_name);
 void bind_service(u32 ssn, const char* name);  // one that no stub names
 void dispatch_syscall(u32 ssn, Call& c);
+Handler find_syscall_handler(const char* name);
 void log_recent_syscalls(u32 count);  // the last ones, kept at -v and above
 const char* syscall_name(u32 ssn);
 

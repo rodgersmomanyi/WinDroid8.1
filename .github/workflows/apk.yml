@@ -1,15 +1,6 @@
-# Builds the kernel and the Android app, and keeps the APK as the run's artifact.
-# A tag v* automatically publishes:
-# - the GitHub Release v<version> with WinDroid-<version>.apk, its .sha256, update.json, and release notes;
-# - the rolling `app-latest` release holding update.json for in-app self-updates (AppUpdater).
-#
-# Small Windows drivers, built-in apps, and patch DLLs live under app/overlay/ and are bundled into the APK
-# so users receive incremental updates without re-downloading the large windows.w10p system image.
-# The full windows.w10p pack is NOT bundled into CI APKs (the app downloads it on demand or imports locally).
-#
-# Signing: the repository secrets ANDROID_KEYSTORE (the keystore, base64) and ANDROID_KEYSTORE_PASSWORD sign with the project's
-# key, so that a build installs over the last one. Without them (pull requests from forks) a key made for the run signs it, and
-# nothing is released that way.
+# Builds the WinDroid8.1 kernel (including WP8.1 ARM32 NT 6.3 subsystem) and Android APK,
+# uploading the APK and its SHA-256 checksum as workflow artifacts.
+# Never bundles copyrighted Microsoft images (.w10p, .wp81p, .ffu) into CI APKs.
 name: APK
 
 on:
@@ -32,35 +23,14 @@ env:
   NDK_VERSION: 28.2.13676358
 
 jobs:
-  detect-image:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    outputs:
-      needs_image: ${{ steps.detect.outputs.needs_image }}
-      image_tag: ${{ steps.detect.outputs.image_tag }}
-      prev_image_tag: ${{ steps.detect.outputs.prev_image_tag }}
-      reason: ${{ steps.detect.outputs.reason }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Detect Windows image tag
-        id: detect
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          CURRENT_TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || '' }}
-        run: scripts/detect_image_update.sh
-
   build:
-    needs: detect-image
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: actions/setup-java@v5
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: 21
@@ -72,7 +42,7 @@ jobs:
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK_VERSION" >> "$GITHUB_ENV"
           rustup toolchain install stable --profile minimal && rustup default stable && rustup target add aarch64-linux-android
 
-      - uses: actions/cache@v6
+      - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry
@@ -80,170 +50,27 @@ jobs:
             ~/.gradle/wrapper
           key: deps-${{ hashFiles('crates/*/Cargo.lock', 'app/*.kts', 'app/gradle/wrapper/gradle-wrapper.properties') }}
 
-      - name: Kernel
+      - name: Kernel (W10M ARM64 + WP8.1 ARM32 NT 6.3)
         run: JOBS=$(nproc) kernel/scripts/build.sh
 
-      - name: App
-        env:
-          IMAGE_TAG: ${{ needs.detect-image.outputs.image_tag }}
+      - name: App (WinDroid8.1)
         run: |
           cd app
-          ./gradlew --no-daemon assembleRelease \
-            -Pw10m.pack= \
-            -Pw10m.imageRepo="${{ github.repository }}" \
-            -Pw10m.updateRepo="${{ github.repository }}" \
-            -Pw10m.imageTag="$IMAGE_TAG"
-          APK=$(ls build/outputs/apk/release/*-release.apk)
-          # Never accidentally bundle the full ~670 MB windows.w10p pack in CI APKs.
-          # Small Windows overlay binaries (.dll/.exe) under assets/overlay/ are intentional.
-          if unzip -l "$APK" | grep -iE '\.w10p$'; then echo "::error::full windows.w10p pack must not be in CI APK"; exit 1; fi
-          echo "APK=$PWD/$APK" >> "$GITHUB_ENV"
-
-      - name: Sign and prepare update manifest
-        env:
-          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE }}
-          PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          IMAGE_TAG: ${{ needs.detect-image.outputs.image_tag }}
-        run: |
-          umask 077; KEYS="$RUNNER_TEMP/keys"; mkdir -p "$KEYS" out
-          export WINDROID_KEYSTORE="$KEYS/windroid.jks"
-          if [ -n "$KEYSTORE" ]; then
-            echo "$KEYSTORE" | base64 --decode > "$WINDROID_KEYSTORE"; printf '%s' "$PASSWORD" > "$KEYS/password"
-          elif [[ "$GITHUB_REF" == refs/tags/* ]]; then
-            echo "::error::a release needs the project's key (secret ANDROID_KEYSTORE)"; exit 1
-          else
-            echo "::warning::no ANDROID_KEYSTORE secret: signed with a key made for this run"
-            printf 'only-this-run' > "$KEYS/password"; export WINDROID_LINEAGE=none
-            keytool -genkeypair -keystore "$WINDROID_KEYSTORE" -storetype PKCS12 -storepass:file "$KEYS/password" -alias windroid \
-              -keyalg RSA -keysize 2048 -validity 365 -dname "CN=WinDroid test build"
+          chmod +x gradlew
+          ./gradlew --no-daemon assembleRelease -Pw10m.pack=
+          APK=$(ls build/outputs/apk/release/*.apk | head -n 1)
+          if unzip -l "$APK" | grep -iE '\.(w10p|wp81p|ffu)$'; then
+            echo "::error::system image must not be bundled in CI APK"
+            exit 1
           fi
-          NAME=WinDroid-$(git rev-parse --short HEAD)
-          [[ "$GITHUB_REF" != refs/tags/* ]] || NAME=WinDroid-${GITHUB_REF_NAME#v}
-          scripts/sign_apk.sh "$APK" "out/$NAME.apk"
-          rm -rf "$KEYS"
-          (cd out && sha256sum "$NAME.apk" | tee "$NAME.apk.sha256" && ls -l)
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          OUT_NAME="WinDroid8.1-$(git rev-parse --short HEAD).apk"
+          cp "$APK" "$GITHUB_WORKSPACE/out/$OUT_NAME"
+          (cd "$GITHUB_WORKSPACE/out" && sha256sum "$OUT_NAME" > "$OUT_NAME.sha256")
+          ls -lh "$GITHUB_WORKSPACE/out"
 
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            TAG="$GITHUB_REF_NAME"
-            EXPECTED_VER="${TAG#v}"
-            BUILD_TOOLS="$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -n 1)"
-            BADGING="$("$BUILD_TOOLS/aapt2" dump badging "out/$NAME.apk")"
-            APK_VER="$(printf '%s\n' "$BADGING" | sed -nE "s/.*versionName='([^']+)'.*/\1/p" | head -n1)"
-            APK_CODE="$(printf '%s\n' "$BADGING" | sed -nE "s/.*versionCode='([0-9]+)'.*/\1/p" | head -n1)"
-            if [[ "$APK_VER" != "$EXPECTED_VER" ]]; then
-              echo "::error::Tag $TAG expects versionName=$EXPECTED_VER, but APK has versionName=$APK_VER (update app/build.gradle.kts)"
-              exit 1
-            fi
-            if [[ -z "$APK_CODE" ]]; then
-              echo "::error::Could not extract versionCode from out/$NAME.apk"
-              exit 1
-            fi
-
-            scripts/release_notes.sh "$TAG" > out/release-notes.md
-            PLAIN_NOTES="$(scripts/release_notes.sh "$TAG" --plain)"
-            APK_SHA256="$(awk '{print $1}' "out/$NAME.apk.sha256")"
-            APK_SIZE="$(stat -c %s "out/$NAME.apk")"
-
-            jq -n \
-              --arg versionName "$APK_VER" \
-              --argjson versionCode "$APK_CODE" \
-              --arg tag "$TAG" \
-              --arg apk "$NAME.apk" \
-              --argjson size "$APK_SIZE" \
-              --arg sha256 "$APK_SHA256" \
-              --arg imageTag "$IMAGE_TAG" \
-              --arg notes "${PLAIN_NOTES:0:4000}" \
-              '{schemaVersion: 1, versionName: $versionName, versionCode: $versionCode, tag: $tag,
-                apk: $apk, size: $size, sha256: $sha256, imageTag: $imageTag, notes: $notes}' \
-              > out/update.json
-            cat out/update.json
-          fi
-          echo "NAME=$NAME" >> "$GITHUB_ENV"
-
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v4
         with:
-          name: ${{ env.NAME }}
-          path: out/
-          if-no-files-found: error
-
-  release:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [detect-image, build]
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@v8
-        with:
-          pattern: WinDroid-*
-          path: out
-          merge-multiple: true
-      - name: Publish release and in-app update manifest
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          NEEDS_IMAGE: ${{ needs.detect-image.outputs.needs_image }}
-          IMAGE_TAG: ${{ needs.detect-image.outputs.image_tag }}
-        run: |
-          set -euo pipefail
-          TAG="$GITHUB_REF_NAME"
-          VERSION="${TAG#v}"
-          APK_NAME="WinDroid-${VERSION}.apk"
-          VERSION_CODE="$(jq -r .versionCode out/update.json)"
-
-          # 1. Publish or update the version release v<version> with APK, checksum, update.json, and release notes.
-          ASSETS=("out/$APK_NAME" "out/$APK_NAME.sha256" "out/update.json")
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            gh release edit "$TAG" --title "WinDroid ${VERSION}" --notes-file out/release-notes.md
-            gh release upload "$TAG" "${ASSETS[@]}" --clobber
-          else
-            gh release create "$TAG" "${ASSETS[@]}" \
-              --title "WinDroid ${VERSION}" \
-              --notes-file out/release-notes.md \
-              --verify-tag
-          fi
-
-          # 2. Update rolling `app-latest` release (not marked Latest) with update.json for in-app self-updates.
-          LATEST_NOTES="In-app self-update manifest for WinDroid v${VERSION} (versionCode ${VERSION_CODE}, image ${IMAGE_TAG}). The APK is hosted in release ${TAG}."
-          if gh release view app-latest > /dev/null 2>&1; then
-            gh release upload app-latest out/update.json --clobber
-            gh release edit app-latest --title "WinDroid app update" --notes "$LATEST_NOTES"
-          else
-            gh release create app-latest out/update.json \
-              --title "WinDroid app update" \
-              --notes "$LATEST_NOTES" \
-              --latest=false
-          fi
-
-          # 3. Verify both app-latest/update.json and v<version>/WinDroid-<version>.apk are served byte-for-byte.
-          BASE="https://github.com/${GH_REPO}/releases/download"
-          served() {
-            curl -fsSL -m 120 -o "$RUNNER_TEMP/served" "$1" && cmp -s "$RUNNER_TEMP/served" "$2"
-          }
-          for check in "$BASE/app-latest/update.json out/update.json" "$BASE/$TAG/$APK_NAME out/$APK_NAME"; do
-            read -r url file <<< "$check"
-            deadline=$((SECONDS + 300))
-            delay=5
-            until served "$url" "$file"; do
-              if (( SECONDS >= deadline )); then
-                echo "::error::Uploaded, but $url did not match after 5 minutes"
-                exit 1
-              fi
-              sleep "$delay"
-              delay=$(( delay * 2 > 30 ? 30 : delay * 2 ))
-            done
-          done
-          echo "Published in-app update: $BASE/$TAG/$APK_NAME"
-
-          if [[ "$NEEDS_IMAGE" == "true" ]]; then
-            {
-              echo "### Manual Windows Image Upload Required"
-              echo ""
-              echo "This release (\`${TAG}\`) expects \`windows.w10p\` on GitHub Release \`${IMAGE_TAG}\`."
-              echo "Build and upload it locally with:"
-              echo ""
-              echo "\`\`\`bash"
-              echo "scripts/publish_image.sh --build full ${IMAGE_TAG}"
-              echo "\`\`\`"
-            } >> "$GITHUB_STEP_SUMMARY"
-          fi
+          name: WinDroid8.1-APK
+          path: out/*
+          retention-days: 30

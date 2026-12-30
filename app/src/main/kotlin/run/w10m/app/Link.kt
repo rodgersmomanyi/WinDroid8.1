@@ -44,6 +44,9 @@ class Link(private val name: String, private var width: Int, private var height:
 
         /** Windows was shut down, or is to start again. */
         fun onEnded(restart: Boolean)
+
+        /** Optional bridge request from Windows guest to open an http(s) URL in Chromium Mobile. */
+        fun onOpenUrl(url: String) {}
     }
 
     // One thread writes, so that input arrives in order and nothing waits on the main thread.
@@ -85,6 +88,9 @@ class Link(private val name: String, private var width: Int, private var height:
     }
 
     fun key(code: Int, down: Boolean) = send("k $code ${if (down) 1 else 0}")
+
+    /** Bidirectional WinDroid8.1 bridge channel (clipboard sync, BROWSER_OPEN, etc.). */
+    fun bridge(command: String) = send("bridge $command")
 
     /** Starts a program, as `program<TAB>argument...`. */
     fun start(program: String) = send("r\t$program")
@@ -191,6 +197,8 @@ class Link(private val name: String, private var width: Int, private var height:
             line.startsWith("x ") -> listener.onEnded(line != "x 0")
             line.startsWith("W ") -> listener.onWifi(line)
             line.startsWith("t ") -> line.split(" ").let { listener.onColors(it[1] == "1", it[2].toInt() or (0xFF shl 24)) }
+            line.startsWith("s open ") -> line.removePrefix("s open ").trim().takeIf { it.startsWith("http://") || it.startsWith("https://") }?.let { listener.onOpenUrl(it) }
+            line.startsWith("B ") -> line.removePrefix("B ").trim().takeIf { it.startsWith("http://") || it.startsWith("https://") }?.let { listener.onOpenUrl(it) }
             // The rest is for desktop programs: the caret, the clipboard, a list of windows, sound recording.
         }
     }

@@ -10,7 +10,7 @@ endif()
 # Messages name source files: not with the folder of whoever builds.
 add_compile_options("-ffile-prefix-map=${CMAKE_CURRENT_SOURCE_DIR}=/pocketnt")
 
-file(GLOB POCKETNT_SOURCES CONFIGURE_DEPENDS src/*.cpp src/*.S src/nt/*.cpp src/win32k/*.cpp src/dcomp/*.cpp src/wow/*.cpp src/wow/*.S)
+file(GLOB POCKETNT_SOURCES CONFIGURE_DEPENDS src/*.cpp src/*.S src/nt/*.cpp src/win32k/*.cpp src/dcomp/*.cpp src/wow/*.cpp src/wow/*.S src/wp81/*.cpp)
 add_executable(pocketnt ${POCKETNT_SOURCES})
 
 # x18 holds the Windows TEB while Windows code runs; the kernel must never use it.

@@ -33,8 +33,10 @@
         android:label="@string/app_name"
         android:networkSecurityConfig="@xml/network_security"
         android:theme="@style/App">
+
+        <!-- WinDroid8.1 Classic WP8.1 Metro Start Screen (Primary Launcher) -->
         <activity
-            android:name=".MainActivity"
+            android:name="tech.rtmhd.windroid81.metro.MetroHomeActivity"
             android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|touchscreen|uiMode|smallestScreenSize|density"
             android:exported="true"
             android:launchMode="singleTask"
@@ -43,11 +45,140 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Long press on the launcher icon: opens SettingsActivity. -->
             <meta-data
                 android:name="android.app.shortcuts"
                 android:resource="@xml/shortcuts" />
         </activity>
+
+        <!-- WP8.1 ARM32 NT 6.3 Kernel Bring-Up Console & FFU Unpacker -->
+        <activity
+            android:name="tech.rtmhd.windroid81.metro.KernelConsoleActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="true"
+            android:label="WP8.1 Kernel Console"
+            android:screenOrientation="portrait"
+            android:theme="@style/App" />
+
+        <!-- Modern Chromium Mobile Bridged Browser with Opera Mini Lite Mode -->
+        <activity
+            android:name="tech.rtmhd.windroid81.browser.MetroBrowserActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|smallestScreenSize"
+            android:exported="true"
+            android:label="Chromium Mobile"
+            android:launchMode="singleTop"
+            android:theme="@style/App"
+            android:windowSoftInputMode="adjustResize" />
+
+        <!-- WP8.1 Xbox Games Hub & 8 Preinstalled Native Games -->
+        <activity
+            android:name="tech.rtmhd.windroid81.games.GamesHubActivity"
+            android:exported="true"
+            android:label="Games Hub"
+            android:screenOrientation="portrait"
+            android:theme="@style/App" />
+        <activity
+            android:name="tech.rtmhd.windroid81.games.GameHostActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:label="Game"
+            android:screenOrientation="portrait"
+            android:theme="@style/App" />
+
+        <!-- Offline XAP / APPX App & Game Store Hub -->
+        <activity
+            android:name="tech.rtmhd.windroid81.store.AppHubActivity"
+            android:exported="true"
+            android:label="App &amp; XAP Hub"
+            android:screenOrientation="portrait"
+            android:theme="@style/App" />
+
+        <!-- Enhanced Companion Apps -->
+        <activity
+            android:name="tech.rtmhd.windroid81.companion.FileManagerPlusActivity"
+            android:exported="false"
+            android:label="File Manager+"
+            android:screenOrientation="portrait"
+            android:theme="@style/App" />
+        <activity
+            android:name="tech.rtmhd.windroid81.companion.MediaPlayerActivity"
+            android:configChanges="orientation|screenSize|keyboardHidden"
+            android:exported="false"
+            android:label="Media Player+"
+            android:theme="@style/App" />
+        <activity
+            android:name="tech.rtmhd.windroid81.companion.ClipboardActivity"
+            android:exported="false"
+            android:label="Clipboard Sync"
+            android:screenOrientation="portrait"
+            android:theme="@style/App" />
+        <activity
+            android:name="tech.rtmhd.windroid81.companion.NotesActivity"
+            android:exported="false"
+            android:label="Notes+"
+            android:screenOrientation="portrait"
+            android:theme="@style/App"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name="tech.rtmhd.windroid81.companion.CalculatorActivity"
+            android:exported="false"
+            android:label="Calculator+"
+            android:screenOrientation="portrait"
+            android:theme="@style/App" />
+        <activity
+            android:name="tech.rtmhd.windroid81.companion.Wp81SettingsActivity"
+            android:exported="true"
+            android:label="Settings"
+            android:screenOrientation="portrait"
+            android:theme="@style/App" />
+
+        <!-- Clean-room ImMobile-inspired Power Tools -->
+        <activity
+            android:name="tech.rtmhd.windroid81.tools.HexEditorActivity"
+            android:exported="false"
+            android:label="Hex Editor"
+            android:screenOrientation="portrait"
+            android:theme="@style/App" />
+        <activity
+            android:name="tech.rtmhd.windroid81.tools.TextEditorActivity"
+            android:exported="false"
+            android:label="Code Editor"
+            android:screenOrientation="portrait"
+            android:theme="@style/App"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name="tech.rtmhd.windroid81.tools.RegistryViewerActivity"
+            android:exported="false"
+            android:label="Registry Viewer"
+            android:screenOrientation="portrait"
+            android:theme="@style/App" />
+        <activity
+            android:name="tech.rtmhd.windroid81.tools.TerminalActivity"
+            android:exported="true"
+            android:label="Command Prompt"
+            android:screenOrientation="portrait"
+            android:theme="@style/App"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name="tech.rtmhd.windroid81.tools.SystemMonitorActivity"
+            android:exported="true"
+            android:label="System Monitor"
+            android:screenOrientation="portrait"
+            android:theme="@style/App" />
+        <activity
+            android:name="tech.rtmhd.windroid81.tools.GitHubBrowserActivity"
+            android:exported="true"
+            android:label="GitHub &amp; WUT Hub"
+            android:screenOrientation="portrait"
+            android:theme="@style/App" />
+
+        <!-- Upstream WinDroid Live Windows Framebuffer Activity -->
+        <activity
+            android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboard|keyboardHidden|navigation|touchscreen|uiMode|smallestScreenSize|density"
+            android:exported="false"
+            android:launchMode="singleTask"
+            android:screenOrientation="portrait" />
+
         <!-- Settings in its own task so opening from the launcher shortcut leaves Windows' task untouched. -->
         <activity
             android:name=".SettingsActivity"
@@ -136,7 +267,7 @@
                 <data android:pathPattern=".*\\.xap" />
                 <data android:pathPattern=".*\\.cer" />
             </intent-filter>
-            <!-- Share any file or Windows package from any Android app directly to WinDroid. -->
+            <!-- Share any file or Windows package from any Android app directly to WinDroid8.1. -->
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />

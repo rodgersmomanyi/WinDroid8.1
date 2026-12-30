@@ -23,6 +23,7 @@
 #include "vm.hpp"
 #include "win32k/session.hpp"
 #include "wow/aot.hpp"
+#include "wp81/wp81.hpp"
 
 using namespace pn;
 
@@ -41,6 +42,10 @@ static void usage() {
                  "                 are started through it (see win32k/host.cpp)\n"
                  "  --system       run PROGRAM as the system account, as services run\n"
                  "  --boot         start Windows 10 Mobile's session 0 with wininit.exe, and with --system PROGRAM in it\n"
+                 "  --wp81         enable Windows Phone 8.1 (NT 6.3 ARM32) subsystem mode\n"
+                 "  --wp81-boot    boot an extracted WP8.1 ARM32 MainOS root via pure-ARM32 Dynarmic engine\n"
+                 "  --wp81-probe EXE  probe a WP8.1 ARM32 PE32 binary with syscall logging\n"
+                 "  --wp81-selftest   run Phase 1 Thumb-2 ARMNT / NT 6.3 kernel self-test and emit JSON\n"
                  "  -v, -vv        log more; -vv traces every system call\n"
                  "PROGRAM is a Windows path (C:\\Windows\\System32\\cmd.exe), a name in System32\n"
                  "(cmd.exe), or a host path that is on one of the drives.\n"
@@ -72,6 +77,8 @@ int main(int argc, char** argv) {
     u32 acp = 0;
     int console = -1;  // -1: when a std handle is a terminal
     bool child = false, as_system = false, host_drive = false;
+    bool wp81_mode = false, wp81_boot = false, wp81_selftest = false;
+    std::string wp81_probe;
     std::string session_socket;
     std::string aot_target;
     std::vector<std::string> kernel_args;  // what every child kernel is started with
@@ -97,6 +104,10 @@ int main(int argc, char** argv) {
         else if (a == "--log" && i + 1 < argc) log_open(argv[++i]);
         else if (a == "--system") as_system = true;
         else if (a == "--boot") g_config.phone_boot = true;
+        else if (a == "--wp81") wp81_mode = true;
+        else if (a == "--wp81-boot") { wp81_mode = true; wp81_boot = true; }
+        else if (a == "--wp81-selftest") { wp81_mode = true; wp81_selftest = true; }
+        else if (a == "--wp81-probe" && i + 1 < argc) { wp81_mode = true; wp81_probe = argv[++i]; }
         else if (a == "--host-drive") host_drive = true;
         else if (a == "--console") console = 1;
         else if (a == "--no-console") console = 0;
@@ -113,7 +124,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "pocketnt: --child without a parent\n");
             return 2;
         }
-    } else if (i >= argc && session_socket.empty() && aot_target.empty()) {
+    } else if (i >= argc && session_socket.empty() && aot_target.empty() && !wp81_selftest && !wp81_boot && wp81_probe.empty()) {
         usage();
     }
     if (child || as_system) {
@@ -136,6 +147,21 @@ int main(int argc, char** argv) {
     {
         char buf[4096];
         if (realpath(root.c_str(), buf)) root = buf;
+    }
+    if (wp81_selftest) {
+        return wp81::run_selftest();
+    }
+    if (!wp81_probe.empty()) {
+        std::vector<std::string> probe_args;
+        for (int k = i; k < argc; ++k) probe_args.push_back(argv[k]);
+        return wp81::probe_pe(root, wp81_probe, probe_args);
+    }
+    if (wp81_boot) {
+        wp81::boot_wp81(root, spec);
+    }
+    if (wp81_mode || wp81::detect_root(root).is_wp81) {
+        PN_INFO("[wp81] detected WP8.1 ARM32 root at %s; entering NT 6.3 bring-up mode", root.c_str());
+        wp81::boot_wp81(root, spec);
     }
     if (!aot_target.empty()) {
         return wow::aot_precompile_cli(root, aot_target);
