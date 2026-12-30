@@ -233,6 +233,9 @@ int run_arm32_loop(Arm32State& st, u64 max_syscalls = 0);
 NTSTATUS setup_wp81_kusd(u32 build);
 NTSTATUS map_pe32_armnt(const std::string& host_path, u32& base_out, ImageInfo& info_out);
 NTSTATUS alloc_guest32(u32& base, u32 size, u32 prot);
+u32 load_file_guest32_ro(const std::string& path, u32* size_out = nullptr);
+const std::string& wp81_root_dir();
+void set_wp81_root_dir(const std::string& root_dir);
 NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
                           const std::u16string& image_path, const std::u16string& cmdline,
                           u32& peb_out, u32& teb_out, u32& stack_top_out,

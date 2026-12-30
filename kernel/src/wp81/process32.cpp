@@ -173,7 +173,15 @@ NTSTATUS setup_wp81_kusd(u32 build) {
     auto put16 = [&](u32 off, u16 v) { std::memcpy(kusd + off, &v, 2); };
     auto put64 = [&](u32 off, u64 v) { std::memcpy(kusd + off, &v, 8); };
 
+    put32(0x000, 1u);           // TickCountLowDeprecated
     put32(0x004, 0x0FA00000u);  // TickCountMultiplier (15.625ms)
+    // InterruptTime (KSYSTEM_TIME at 0x008: LowPart, High1Time, High2Time)
+    put32(0x008, 100000u);
+    // SystemTime (KSYSTEM_TIME at 0x014: ~2026-01-01 in Windows FILETIME)
+    const u64 ft = 134117088000000000ull;
+    put32(0x014, static_cast<u32>(ft));
+    put32(0x018, static_cast<u32>(ft >> 32));
+    put32(0x01C, static_cast<u32>(ft >> 32));
     put16(0x02C, IMAGE_FILE_MACHINE_ARMNT);  // ImageNumberLow
     put16(0x02E, IMAGE_FILE_MACHINE_ARMNT);  // ImageNumberHigh
     const std::u16string root = u"C:\\Windows";
@@ -192,6 +200,7 @@ NTSTATUS setup_wp81_kusd(u32 build) {
     put32(0x2D8, 1u);        // ActiveConsoleId
     put32(0x2E8, 512u * 1024u);  // NumberOfPhysicalPages (2 GB)
     put64(0x300, 10'000'000ull); // QpcFrequency (10 MHz)
+    put32(0x320, 1u);        // TickCountQuad low
     put32(0x3C0, 1u);        // ActiveProcessorCount
     put32(0x3C4, 1u);        // ActiveGroupCount
     return st::SUCCESS;
@@ -253,7 +262,12 @@ NTSTATUS map_pe32_armnt(const std::string& host_path, u32& base_out, ImageInfo& 
     return st::SUCCESS;
 }
 
-u32 load_file_guest32_ro(const std::string& path) {
+static std::string g_wp81_root;
+
+const std::string& wp81_root_dir() { return g_wp81_root; }
+void set_wp81_root_dir(const std::string& root_dir) { g_wp81_root = root_dir; }
+
+u32 load_file_guest32_ro(const std::string& path, u32* size_out) {
     int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) return 0;
     struct stat sb{};
@@ -272,6 +286,7 @@ u32 load_file_guest32_ro(const std::string& path) {
     u64 b = base, s = sz;
     u32 old = 0;
     AddressSpace::get().protect(b, s, PAGE_READONLY, old);
+    if (size_out) *size_out = static_cast<u32>(sb.st_size);
     return base;
 }
 
@@ -283,6 +298,8 @@ NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
                           const std::u16string& image_path, const std::u16string& cmdline,
                           u32& peb_out, u32& teb_out, u32& stack_top_out,
                           const std::string& root_dir) {
+    if (!root_dir.empty()) g_wp81_root = root_dir;
+
     u32 meta_base = 0;
     NTSTATUS s = alloc_guest32(meta_base, 0x10000, PAGE_READWRITE);
     if (!nt_success(s)) return s;
@@ -291,6 +308,7 @@ NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
     const u32 teb_addr = meta_base + 0x1000;
     const u32 params_addr = meta_base + 0x2000;
     const u32 strings_addr = meta_base + 0x3000;
+    const u32 env_addr = meta_base + 0x5000;
 
     u32 stack_base = 0;
     const u32 stack_size = 0x100000;  // 1 MB initial ARM32 stack
@@ -298,11 +316,20 @@ NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
     if (!nt_success(s)) return s;
     const u32 stack_top = (stack_base + stack_size - 0x100) & ~7u;
 
+    auto put_u32 = [](u32 addr, u32 v) {
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(addr)), &v, 4);
+    };
+    auto put_u16 = [](u32 addr, u16 v) {
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(addr)), &v, 2);
+    };
+
     auto* peb = reinterpret_cast<Peb32*>(static_cast<uintptr_t>(peb_addr));
-    std::memset(peb, 0, sizeof(Peb32));
+    std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(peb_addr)), 0, 0x1000);
+    peb->Mutant = 0xFFFFFFFFu;
     peb->ImageBaseAddress = image_base;
     peb->ProcessParameters = params_addr;
     peb->NumberOfProcessors = 1;
+    peb->CriticalSectionTimeout = -25920000000000LL;  // 30 days in 100ns units
     peb->OSMajorVersion = kNtMajorWp81;
     peb->OSMinorVersion = kNtMinorWp81;
     peb->OSBuildNumber = static_cast<u16>(build ? build : kDefaultBuild);
@@ -312,8 +339,12 @@ NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
     peb->ImageSubsystemMinorVersion = img.subsystem_minor;
     peb->HeapSegmentReserve = 0x100000;
     peb->HeapSegmentCommit = 0x2000;
+    peb->HeapDeCommitTotalFreeThreshold = 0x10000;
+    peb->HeapDeCommitFreeBlockThreshold = 0x1000;
     peb->MaximumNumberOfHeaps = 16;
-    peb->ProcessHeaps = meta_base + 0x400;
+    peb->ProcessHeaps = peb_addr + 0x800;
+    put_u32(peb_addr + 0xC0, 1u);   // ActiveProcessAffinityMask
+    put_u32(peb_addr + 0x1D4, 0u);  // SessionId = 0
 
     if (!root_dir.empty()) {
         const std::string apiset_path = find_sys32_file(root_dir, "apisetschema.dll");
@@ -341,26 +372,68 @@ NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
     }
 
     auto* params = reinterpret_cast<RtlUserProcessParameters32*>(static_cast<uintptr_t>(params_addr));
-    std::memset(params, 0, sizeof(RtlUserProcessParameters32));
+    std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(params_addr)), 0, 0x1000);
     params->MaximumLength = 0x1000;
-    params->Length = sizeof(RtlUserProcessParameters32);
+    params->Length = 0x2A4;
     params->Flags = 1;  // RTL_USER_PROCESS_PARAMETERS_NORMALIZED
 
+    const std::u16string cur_dir = u"C:\\Windows\\System32\\";
+    const std::u16string dll_path = u"C:\\Windows\\System32";
+    const std::u16string win_title = u"smss.exe";
     u32 sptr = strings_addr;
+    write_ustring32(params_addr + offsetof(RtlUserProcessParameters32, CurrentDirectoryDosPath), sptr, cur_dir);
+    sptr = (sptr + static_cast<u32>((cur_dir.size() + 2) * 2) + 7u) & ~7u;
+    write_ustring32(params_addr + offsetof(RtlUserProcessParameters32, DllPath), sptr, dll_path);
+    sptr = (sptr + static_cast<u32>((dll_path.size() + 2) * 2) + 7u) & ~7u;
     write_ustring32(params_addr + offsetof(RtlUserProcessParameters32, ImagePathName), sptr, image_path);
-    sptr += static_cast<u32>((image_path.size() + 2) * 2);
+    sptr = (sptr + static_cast<u32>((image_path.size() + 2) * 2) + 7u) & ~7u;
     write_ustring32(params_addr + offsetof(RtlUserProcessParameters32, CommandLine), sptr, cmdline);
+    sptr = (sptr + static_cast<u32>((cmdline.size() + 2) * 2) + 7u) & ~7u;
+    write_ustring32(params_addr + offsetof(RtlUserProcessParameters32, WindowTitle), sptr, win_title);
+
+    // Double-NUL-terminated UTF-16 initial environment block
+    static const char16_t* kEnvVars[] = {
+        u"SystemRoot=C:\\Windows",
+        u"SystemDrive=C:",
+        u"windir=C:\\Windows",
+        u"Path=C:\\Windows\\System32;C:\\Windows",
+    };
+    u32 eptr = env_addr;
+    for (const char16_t* kv : kEnvVars) {
+        size_t len = 0;
+        while (kv[len]) ++len;
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(eptr)), kv, (len + 1) * 2);
+        eptr += static_cast<u32>((len + 1) * 2);
+    }
+    put_u16(eptr, 0);
+    eptr += 2;
+    params->Environment = env_addr;
+    put_u32(params_addr + 0x290, eptr - env_addr);  // EnvironmentSize
 
     auto* teb = reinterpret_cast<Teb32*>(static_cast<uintptr_t>(teb_addr));
-    std::memset(teb, 0, sizeof(Teb32));
+    std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(teb_addr)), 0, 0x1000);
     teb->ExceptionList = 0xFFFFFFFFu;
     teb->StackBase = stack_base + stack_size;
     teb->StackLimit = stack_base;
     teb->Self = teb_addr;
-    teb->ClientId.UniqueProcess = static_cast<u32>(getpid());
-    teb->ClientId.UniqueThread = static_cast<u32>(gettid());
+    const u32 pid32 = static_cast<u32>(getpid());
+    const u32 tid32 = static_cast<u32>(gettid());
+    teb->ClientId.UniqueProcess = pid32;
+    teb->ClientId.UniqueThread = tid32;
     teb->ProcessEnvironmentBlock = peb_addr;
     teb->CurrentLocale = 0x0409u;  // en-US
+    // ActivationContextStack (at 0x184) & pointer (at 0x1A8)
+    const u32 act_cache = teb_addr + 0x184 + 4;
+    put_u32(act_cache, act_cache);
+    put_u32(act_cache + 4, act_cache);
+    put_u32(teb_addr + 0x184 + 0x0C, 2u);
+    put_u32(teb_addr + 0x1A8, teb_addr + 0x184);
+    put_u32(teb_addr + 0x1D4, 0x4D8u);  // GdiTebBatch
+    put_u32(teb_addr + 0x6B4, pid32);   // RealClientId.UniqueProcess
+    put_u32(teb_addr + 0x6B8, tid32);   // RealClientId.UniqueThread
+    put_u16(teb_addr + 0xBF8 + 2, 261 * 2);  // StaticUnicodeString.MaximumLength
+    put_u32(teb_addr + 0xBF8 + 4, teb_addr + 0xC00);  // StaticUnicodeString.Buffer
+    put_u32(teb_addr + 0xE0C, stack_base);   // DeallocationStack
 
     peb_out = peb_addr;
     teb_out = teb_addr;

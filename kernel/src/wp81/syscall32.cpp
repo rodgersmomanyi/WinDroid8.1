@@ -16,8 +16,10 @@
 #include <unordered_map>
 #include <vector>
 
+#include "../fs.hpp"
 #include "../image.hpp"
 #include "../log.hpp"
+#include "../object.hpp"
 #include "../syscall.hpp"
 #include "../thread.hpp"
 #include "../vm.hpp"
@@ -260,35 +262,239 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         const u32 buf = arg32(r, sp, 3);
         const u32 len = arg32(r, sp, 4);
         const u32 ret_ptr = arg32(r, sp, 5);
-        if (cls != 0) return st::INVALID_INFO_CLASS;
-        struct MemInfo32 {
-            u32 BaseAddress;
-            u32 AllocationBase;
-            u32 AllocationProtect;
-            u32 RegionSize;
-            u32 State;
-            u32 Protect;
-            u32 Type;
-        };
-        if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, sizeof(MemInfo32));
-        if (len < sizeof(MemInfo32) || !is_writable_mem32(buf, sizeof(MemInfo32))) return st::INFO_LENGTH_MISMATCH;
-        MemInfo mi{};
-        if (!AddressSpace::get().query(addr, mi)) return st::INVALID_ADDRESS;
-        MemInfo32 m32{
-            static_cast<u32>(mi.BaseAddress),
-            static_cast<u32>(mi.AllocationBase),
-            mi.AllocationProtect,
-            static_cast<u32>(mi.RegionSize),
-            mi.State,
-            mi.Protect,
-            mi.Type,
-        };
-        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &m32, sizeof(m32));
+        auto& as = AddressSpace::get();
+        if (cls == 0 || cls == 8) {  // MemoryBasicInformation
+            struct MemInfo32 {
+                u32 BaseAddress;
+                u32 AllocationBase;
+                u32 AllocationProtect;
+                u32 RegionSize;
+                u32 State;
+                u32 Protect;
+                u32 Type;
+            };
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, sizeof(MemInfo32));
+            if (len < sizeof(MemInfo32) || !is_writable_mem32(buf, sizeof(MemInfo32))) return st::INFO_LENGTH_MISMATCH;
+            MemInfo mi{};
+            if (!as.query(addr, mi)) return st::INVALID_PARAMETER;
+            MemInfo32 m32{
+                static_cast<u32>(mi.BaseAddress),
+                static_cast<u32>(mi.AllocationBase),
+                mi.AllocationProtect,
+                static_cast<u32>(mi.RegionSize),
+                mi.State,
+                mi.Protect,
+                mi.Type,
+            };
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &m32, sizeof(m32));
+            return st::SUCCESS;
+        }
+        if (cls == 2) {  // MemoryMappedFilenameInformation (UnicodeString32 + UTF-16 path)
+            auto sec = as.section_at(addr);
+            if (!sec || sec->nt_path.empty()) return st::INVALID_ADDRESS;
+            const std::u16string mname = device_path(sec->nt_path);
+            const u32 need = static_cast<u32>(sizeof(UnicodeString32) + (mname.size() + 1) * 2);
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, need);
+            if (len < need || !is_writable_mem32(buf, need)) return st::BUFFER_OVERFLOW;
+            UnicodeString32 us{
+                static_cast<u16>(mname.size() * 2),
+                static_cast<u16>((mname.size() + 1) * 2),
+                buf + static_cast<u32>(sizeof(UnicodeString32)),
+            };
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &us, sizeof(us));
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(us.Buffer)), mname.data(), mname.size() * 2);
+            u16 nul = 0;
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(us.Buffer + mname.size() * 2)), &nul, 2);
+            return st::SUCCESS;
+        }
+        if (cls == 3) {  // MemoryRegionInformation (32-bit, 0x14 bytes)
+            struct MemRegion32 {
+                u32 AllocationBase;
+                u32 AllocationProtect;
+                u32 RegionType;
+                u32 RegionSize;
+                u32 CommitSize;
+            };
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, sizeof(MemRegion32));
+            if (len < sizeof(MemRegion32) || !is_writable_mem32(buf, sizeof(MemRegion32))) return st::INFO_LENGTH_MISMATCH;
+            MemInfo mi{};
+            if (!as.query(addr, mi) || mi.State == MEM_FREE) return st::INVALID_ADDRESS;
+            u64 total = 0;
+            for (u64 a = mi.AllocationBase;;) {
+                MemInfo seg{};
+                if (!as.query(a, seg) || seg.AllocationBase != mi.AllocationBase || seg.RegionSize == 0) break;
+                total += seg.RegionSize;
+                a += seg.RegionSize;
+            }
+            MemRegion32 mr{
+                static_cast<u32>(mi.AllocationBase),
+                mi.AllocationProtect,
+                mi.Type == MEM_PRIVATE ? 1u : mi.Type == MEM_MAPPED ? 2u : 4u,
+                static_cast<u32>(total),
+                static_cast<u32>(total),
+            };
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &mr, sizeof(mr));
+            return st::SUCCESS;
+        }
+        if (cls == 6) {  // MemoryImageInformation (32-bit, 0x0C bytes)
+            struct MemImage32 {
+                u32 ImageBase;
+                u32 SizeOfImage;
+                u32 Flags;
+            };
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, sizeof(MemImage32));
+            if (len < sizeof(MemImage32) || !is_writable_mem32(buf, sizeof(MemImage32))) return st::INFO_LENGTH_MISMATCH;
+            auto sec = as.section_at(addr);
+            if (!sec || !sec->image) return st::INVALID_ADDRESS;
+            MemInfo mi{};
+            as.query(addr, mi);
+            MemImage32 img32{static_cast<u32>(mi.AllocationBase), sec->img.size_of_image, 0};
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &img32, sizeof(img32));
+            return st::SUCCESS;
+        }
+        return st::INVALID_INFO_CLASS;
+    }
+
+    if (std::strcmp(name, "NtFlushInstructionCache") == 0 ||
+        std::strcmp(name, "NtFlushProcessWriteBuffers") == 0 ||
+        std::strcmp(name, "NtLockVirtualMemory") == 0 ||
+        std::strcmp(name, "NtUnlockVirtualMemory") == 0 ||
+        std::strcmp(name, "NtSetInformationVirtualMemory") == 0 ||
+        std::strcmp(name, "NtTestAlert") == 0 ||
+        std::strcmp(name, "NtInitializeRegistry") == 0 ||
+        std::strcmp(name, "NtFlushKey") == 0 ||
+        std::strcmp(name, "NtIsUILanguageComitted") == 0 ||
+        std::strcmp(name, "NtCloseObjectAuditAlarm") == 0 ||
+        std::strcmp(name, "NtOpenObjectAuditAlarm") == 0 ||
+        std::strcmp(name, "NtTraceEvent") == 0) {
         return st::SUCCESS;
     }
 
-    if (std::strcmp(name, "NtFlushInstructionCache") == 0) {
+    if (std::strcmp(name, "NtGetCurrentProcessorNumber") == 0) {
+        return 0;
+    }
+    if (std::strcmp(name, "NtGetCurrentProcessorNumberEx") == 0) {
+        const u32 p = arg32(r, sp, 0);
+        if (p && is_writable_mem32(p, 4)) write_u32(p, 0);
         return st::SUCCESS;
+    }
+    if (std::strcmp(name, "NtQueryTimerResolution") == 0) {
+        const u32 a = arg32(r, sp, 0), b = arg32(r, sp, 1), c = arg32(r, sp, 2);
+        if (a && is_writable_mem32(a, 4)) write_u32(a, 156250);
+        if (b && is_writable_mem32(b, 4)) write_u32(b, 5000);
+        if (c && is_writable_mem32(c, 4)) write_u32(c, 156250);
+        return st::SUCCESS;
+    }
+    if (std::strcmp(name, "NtSetTimerResolution") == 0) {
+        const u32 out = arg32(r, sp, 2);
+        if (out && is_writable_mem32(out, 4)) write_u32(out, 156250);
+        return st::SUCCESS;
+    }
+    if (std::strcmp(name, "NtGetMUIRegistryInfo") == 0) {
+        return st::OBJECT_NAME_NOT_FOUND;
+    }
+    if (std::strcmp(name, "NtQuerySystemEnvironmentValue") == 0 ||
+        std::strcmp(name, "NtQuerySystemEnvironmentValueEx") == 0) {
+        return 0xC0000100u;  // STATUS_VARIABLE_NOT_FOUND
+    }
+    if (std::strcmp(name, "NtTraceControl") == 0) {
+        const u32 ret_len = arg32(r, sp, 5);
+        if (ret_len && is_writable_mem32(ret_len, 4)) write_u32(ret_len, 0);
+        return st::SUCCESS;
+    }
+    if (std::strcmp(name, "NtDisplayString") == 0) {
+        const u32 us_addr = arg32(r, sp, 0);
+        if (us_addr && is_valid_mem32(us_addr, sizeof(UnicodeString32))) {
+            UnicodeString32 us{};
+            std::memcpy(&us, reinterpret_cast<const void*>(static_cast<uintptr_t>(us_addr)), sizeof(us));
+            std::string msg;
+            if (us.Buffer && us.Length && is_valid_mem32(us.Buffer, us.Length)) {
+                const auto* w = reinterpret_cast<const u16*>(static_cast<uintptr_t>(us.Buffer));
+                for (u32 i = 0; i < us.Length / 2 && i < 256; ++i) {
+                    msg.push_back(w[i] < 128 && w[i] >= 32 ? static_cast<char>(w[i]) : ' ');
+                }
+            }
+            PN_INFO("[wp81-display] %s", msg.c_str());
+        }
+        return st::SUCCESS;
+    }
+    if (std::strcmp(name, "NtInitializeNlsFiles") == 0) {
+        const u32 base_ptr = arg32(r, sp, 0);
+        const u32 lcid_ptr = arg32(r, sp, 1);
+        const u32 rev_ptr = arg32(r, sp, 2);
+        const std::string p = find_sys32_file_icase(wp81_root_dir(), "locale.nls");
+        if (p.empty()) return st::OBJECT_NAME_NOT_FOUND;
+        u32 sz = 0;
+        const u32 base = load_file_guest32_ro(p, &sz);
+        if (!base) return st::NO_MEMORY;
+        if (base_ptr && is_writable_mem32(base_ptr, 4)) write_u32(base_ptr, base);
+        if (lcid_ptr && is_writable_mem32(lcid_ptr, 4)) write_u32(lcid_ptr, 0x0409u);
+        if (rev_ptr && is_writable_mem32(rev_ptr, 8)) {
+            write_u32(rev_ptr, 0);
+            write_u32(rev_ptr + 4, 0);
+        }
+        return st::SUCCESS;
+    }
+    if (std::strcmp(name, "NtGetNlsSectionPtr") == 0) {
+        const u32 type = arg32(r, sp, 0);
+        const u32 id = arg32(r, sp, 1);
+        const u32 base_ptr = arg32(r, sp, 3);
+        const u32 size_ptr = arg32(r, sp, 4);
+        std::string fname;
+        if (type == 11) fname = "C_" + std::to_string(id) + ".NLS";
+        else if (type == 9) fname = "SortDefault.nls";
+        else if (type == 12) {
+            fname = "normnfc.nls";
+            if (id == 2) fname = "normnfd.nls";
+            else if (id == 5) fname = "normnfkc.nls";
+            else if (id == 6) fname = "normnfkd.nls";
+            else if (id == 13) fname = "normidna.nls";
+        } else {
+            return st::OBJECT_NAME_NOT_FOUND;
+        }
+        const std::string p = find_sys32_file_icase(wp81_root_dir(), fname.c_str());
+        if (p.empty()) return st::OBJECT_NAME_NOT_FOUND;
+        u32 sz = 0;
+        const u32 base = load_file_guest32_ro(p, &sz);
+        if (!base) return st::NO_MEMORY;
+        if (base_ptr && is_writable_mem32(base_ptr, 4)) write_u32(base_ptr, base);
+        if (size_ptr && is_writable_mem32(size_ptr, 4)) write_u32(size_ptr, sz);
+        return st::SUCCESS;
+    }
+    if (std::strcmp(name, "NtRaiseException") == 0) {
+        const u32 rec_addr = arg32(r, sp, 0);
+        const u32 ctx_addr = arg32(r, sp, 1);
+        const u32 first_chance = arg32(r, sp, 2) & 1u;
+        u32 code = 0xC0000005u, flags = 0, exc_addr = 0, nparams = 0;
+        u32 p0 = 0, p1 = 0;
+        if (rec_addr && is_valid_mem32(rec_addr, 20)) {
+            code = read_u32(rec_addr + 0);
+            flags = read_u32(rec_addr + 4);
+            exc_addr = read_u32(rec_addr + 12);
+            nparams = read_u32(rec_addr + 16);
+            if (nparams >= 1 && is_valid_mem32(rec_addr + 20, 4)) p0 = read_u32(rec_addr + 20);
+            if (nparams >= 2 && is_valid_mem32(rec_addr + 24, 4)) p1 = read_u32(rec_addr + 24);
+        }
+        u32 ctx_pc = 0, ctx_lr = 0, ctx_sp = 0;
+        if (ctx_addr && is_valid_mem32(ctx_addr, 0x48)) {
+            ctx_sp = read_u32(ctx_addr + 0x38);
+            ctx_lr = read_u32(ctx_addr + 0x3C);
+            ctx_pc = read_u32(ctx_addr + 0x40);
+        }
+        PN_INFO("[wp81] NtRaiseException(code=0x%08x flags=0x%x addr=0x%08x first=%u params=%u [0x%08x, 0x%08x] ctx_pc=0x%08x ctx_lr=0x%08x ctx_sp=0x%08x)",
+                code, flags, exc_addr, first_chance, nparams, p0, p1, ctx_pc, ctx_lr, ctx_sp);
+        if (g_verbose >= 1) {
+            std::fprintf(stderr,
+                         "[wp81] NtRaiseException(code=0x%08x flags=0x%x addr=0x%08x first=%u params=%u [0x%08x, 0x%08x] ctx_pc=0x%08x ctx_lr=0x%08x ctx_sp=0x%08x)\n",
+                         code, flags, exc_addr, first_chance, nparams, p0, p1, ctx_pc, ctx_lr, ctx_sp);
+            std::fflush(stderr);
+        }
+        st.terminated = true;
+        st.exit_status = code;
+        st.fault_reason = "unhandled exception";
+        st.fault_addr = exc_addr;
+        st.fault_pc = ctx_pc ? ctx_pc : st.r[15];
+        return code;
     }
 
     if (std::strcmp(name, "NtDelayExecution") == 0) {
@@ -316,7 +522,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         const u32 buf = arg32(r, sp, 1);
         const u32 len = arg32(r, sp, 2);
         const u32 ret_ptr = arg32(r, sp, 3);
-        if (cls == 0) {  // SystemBasicInformation (32-bit, 0x2C bytes)
+        if (cls == 0 || cls == 0x3E) {  // SystemBasicInformation / SystemEmulationBasicInformation (32-bit, 0x2C bytes)
             struct SysBasic32 {
                 u32 Reserved;
                 u32 TimerResolution;
@@ -347,6 +553,73 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &info, sizeof(info));
             return st::SUCCESS;
         }
+        if (cls == 1 || cls == 0x3F) {  // SystemProcessorInformation (12 bytes)
+            struct SysProc32 { u16 Arch, Level, Rev, MaxProcs; u32 Features; };
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, sizeof(SysProc32));
+            if (len < sizeof(SysProc32) || !is_writable_mem32(buf, sizeof(SysProc32))) return st::INFO_LENGTH_MISMATCH;
+            SysProc32 p{5, 7, 1, 1, 0};  // PROCESSOR_ARCHITECTURE_ARM
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &p, sizeof(p));
+            return st::SUCCESS;
+        }
+        if (cls == 0x09) {  // SystemFlagsInformation (NtGlobalFlag)
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 4);
+            if (len < 4 || !is_writable_mem32(buf, 4)) return st::INFO_LENGTH_MISMATCH;
+            write_u32(buf, 0);
+            return st::SUCCESS;
+        }
+        if (cls == 0x1C) {  // SystemTimeAdjustmentInformation
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 12);
+            if (len < 12 || !is_writable_mem32(buf, 12)) return st::INFO_LENGTH_MISMATCH;
+            write_u32(buf, 156250);
+            write_u32(buf + 4, 156250);
+            write_u32(buf + 8, 1);
+            return st::SUCCESS;
+        }
+        if (cls == 0x23) {  // SystemKernelDebuggerInformation
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 2);
+            if (len < 2 || !is_writable_mem32(buf, 2)) return st::INFO_LENGTH_MISMATCH;
+            const u16 kd = 0x0100;  // Enabled=0, NotPresent=1
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &kd, 2);
+            return st::SUCCESS;
+        }
+        if (cls == 0x32) {  // SystemRangeStartInformation (32-bit kernel start)
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 4);
+            if (len < 4 || !is_writable_mem32(buf, 4)) return st::INFO_LENGTH_MISMATCH;
+            write_u32(buf, 0x80000000u);
+            return st::SUCCESS;
+        }
+        if (cls == 0x3A) {  // SystemRecommendedSharedDataAlignment
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 4);
+            if (len < 4 || !is_writable_mem32(buf, 4)) return st::INFO_LENGTH_MISMATCH;
+            write_u32(buf, 64);
+            return st::SUCCESS;
+        }
+        if (cls == 0x67) {  // SystemCodeIntegrityInformation
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 8);
+            if (len < 8 || !is_writable_mem32(buf, 8)) return st::INFO_LENGTH_MISMATCH;
+            write_u32(buf, 8);
+            write_u32(buf + 4, 0x203u);
+            return st::SUCCESS;
+        }
+        if (cls == 0x91) {  // SystemSecureBootInformation
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 2);
+            if (len < 2 || !is_writable_mem32(buf, 2)) return st::INFO_LENGTH_MISMATCH;
+            const u16 sb = 0;
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &sb, 2);
+            return st::SUCCESS;
+        }
+        if (t_self && (cls == 0x03 || cls == 0x2C || cls == 0x66 || cls == 0x69 || cls == 0x07 || cls == 0x5A)) {
+            Handler fn = find_syscall_handler("NtQuerySystemInformation");
+            if (fn) {
+                ucontext_t uc{};
+                uc.uc_mcontext.regs[0] = cls;
+                uc.uc_mcontext.regs[1] = buf;
+                uc.uc_mcontext.regs[2] = len;
+                uc.uc_mcontext.regs[3] = ret_ptr;
+                Call c{&uc, t_self};
+                return static_cast<NTSTATUS>(fn(c));
+            }
+        }
         return st::INVALID_INFO_CLASS;
     }
 
@@ -355,21 +628,75 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         const u32 buf = arg32(r, sp, 2);
         const u32 len = arg32(r, sp, 3);
         const u32 ret_ptr = arg32(r, sp, 4);
-        if (cls == 0 && len >= 24 && is_writable_mem32(buf, 24)) {  // ProcessBasicInformation32
-            u32 pbi[6] = {0, st.peb32, 1, 0, static_cast<u32>(getpid()), 4};
-            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), pbi, sizeof(pbi));
-            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 24);
-            return st::SUCCESS;
-        }
-        if (cls == 0x1A && len >= 4 && is_writable_mem32(buf, 4)) {  // ProcessWow64Information = 0 on native ARM32
-            write_u32(buf, 0);
+        auto put_u32_info = [&](u32 val) -> NTSTATUS {
             if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 4);
+            if (len < 4 || !is_writable_mem32(buf, 4)) return st::INFO_LENGTH_MISMATCH;
+            write_u32(buf, val);
             return st::SUCCESS;
-        }
-        if (cls == 0x07 && len >= 4 && is_writable_mem32(buf, 4)) {  // ProcessDebugPort = 0
-            write_u32(buf, 0);
-            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 4);
+        };
+        auto put_ustr32_info = [&](const std::u16string& s) -> NTSTATUS {
+            const u32 need = static_cast<u32>(sizeof(UnicodeString32) + (s.size() + 1) * 2);
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, need);
+            if (len < need || !is_writable_mem32(buf, need)) return st::INFO_LENGTH_MISMATCH;
+            UnicodeString32 us{
+                static_cast<u16>(s.size() * 2),
+                static_cast<u16>((s.size() + 1) * 2),
+                buf + static_cast<u32>(sizeof(UnicodeString32)),
+            };
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &us, sizeof(us));
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(us.Buffer)), s.data(), s.size() * 2);
+            u16 nul = 0;
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(us.Buffer + s.size() * 2)), &nul, 2);
             return st::SUCCESS;
+        };
+        switch (cls) {
+            case 0x00: {  // ProcessBasicInformation32 (24 bytes, or 32 bytes for ExtendedBasic)
+                const u32 pid = static_cast<u32>(getpid());
+                u32 pbi[6] = {0, st.peb32, 1, 8, pid, 4};
+                if (len == 32 && is_writable_mem32(buf, 32) && read_u32(buf) >= 32) {
+                    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf + 4)), pbi, sizeof(pbi));
+                    write_u32(buf + 28, 0);  // Flags
+                    if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 32);
+                    return st::SUCCESS;
+                }
+                if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 24);
+                if (len < 24 || !is_writable_mem32(buf, 24)) return st::INFO_LENGTH_MISMATCH;
+                std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), pbi, sizeof(pbi));
+                return st::SUCCESS;
+            }
+            case 0x07: return put_u32_info(0);          // ProcessDebugPort
+            case 0x0C: return put_u32_info(0);          // ProcessDefaultHardErrorMode
+            case 0x14: return put_u32_info(static_cast<u32>(handles().snapshot().size()));  // ProcessHandleCount
+            case 0x15: return put_u32_info(1);          // ProcessAffinityMask
+            case 0x18: return put_u32_info(0);          // ProcessSessionInformation (SMSS = session 0)
+            case 0x1A: return put_u32_info(0);          // ProcessWow64Information (native ARM32 = 0)
+            case 0x1B: return put_ustr32_info(device_path(process().image_path));  // ProcessImageFileName
+            case 0x1E: return st::PORT_NOT_SET;         // ProcessDebugObjectHandle
+            case 0x1F: return put_u32_info(1);          // ProcessDebugFlags (not debugged)
+            case 0x22: return put_u32_info(0x0Au);      // ProcessExecuteFlags (NX enabled, permanent)
+            case 0x24: {                                // ProcessCookie (used by ntdll!LdrpInitSecurityCookie / RtlEncodePointer)
+                const u32 cookie = (static_cast<u32>(getpid()) * 0x9E3779B1u) | 1u;
+                return put_u32_info(cookie);
+            }
+            case 0x2B: {                                // ProcessImageFileNameWin32
+                const std::u16string& ip = process().image_path;
+                const std::u16string dos = ip.rfind(u"\\??\\", 0) == 0 ? ip.substr(4) : ip;
+                return put_ustr32_info(dos);
+            }
+            case 0x2D: return put_u32_info(0);          // ProcessAffinityUpdateMode
+            case 0x34: {                                // ProcessMitigationPolicy {Policy, Flags}
+                if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 8);
+                if (len < 8 || !is_writable_mem32(buf, 8)) return st::INFO_LENGTH_MISMATCH;
+                write_u32(buf + 4, 0);
+                return st::SUCCESS;
+            }
+            case 0x3C: return put_ustr32_info(process().command_line);  // ProcessCommandLineInformation
+            case 0x3D: {                                // ProcessProtectionInformation (1 byte)
+                if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 1);
+                if (len < 1 || !is_writable_mem32(buf, 1)) return st::INFO_LENGTH_MISMATCH;
+                *reinterpret_cast<u8*>(static_cast<uintptr_t>(buf)) = 0;
+                return st::SUCCESS;
+            }
         }
         return st::INVALID_INFO_CLASS;
     }
@@ -846,27 +1173,209 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     }
 
     // -- Time / Thread / Process / Misc --
-    if (std::strcmp(name, "NtQuerySystemTime") == 0) {
+    if (std::strcmp(name, "NtQuerySystemTime") == 0 ||
+        std::strcmp(name, "NtAllocateLocallyUniqueId") == 0) {
+        return call_nt64(name, {arg32(r, sp, 0)});
+    }
+    if (std::strcmp(name, "NtQueryDefaultLocale") == 0 ||
+        std::strcmp(name, "NtSetDefaultLocale") == 0) {
+        return call_nt64(name, {arg32(r, sp, 0), arg32(r, sp, 1)});
+    }
+    if (std::strcmp(name, "NtQueryDefaultUILanguage") == 0 ||
+        std::strcmp(name, "NtQueryInstallUILanguage") == 0 ||
+        std::strcmp(name, "NtSetDefaultUILanguage") == 0) {
         return call_nt64(name, {arg32(r, sp, 0)});
     }
     if (std::strcmp(name, "NtYieldExecution") == 0) {
         return call_nt64(name, {});
     }
-    if (std::strcmp(name, "NtSetInformationThread") == 0 || std::strcmp(name, "NtQueryInformationThread") == 0) {
-        return call_nt64(name, {
-            expand_handle(arg32(r, sp, 0)),
-            arg32(r, sp, 1),
-            arg32(r, sp, 2),
-            arg32(r, sp, 3),
-            std::strcmp(name, "NtQueryInformationThread") == 0 ? arg32(r, sp, 4) : 0,
-        });
+    if (std::strcmp(name, "NtQueryInformationThread") == 0) {
+        const u32 cls = arg32(r, sp, 1);
+        const u32 buf = arg32(r, sp, 2);
+        const u32 len = arg32(r, sp, 3);
+        const u32 ret_ptr = arg32(r, sp, 4);
+        if (cls == 0) {  // ThreadBasicInformation32 (28 bytes)
+            struct Tbi32 { u32 ExitStatus, Teb, Pid, Tid, Affinity; i32 Priority, BasePriority; };
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, sizeof(Tbi32));
+            if (len < sizeof(Tbi32) || !is_writable_mem32(buf, sizeof(Tbi32))) return st::INFO_LENGTH_MISMATCH;
+            Tbi32 tbi{0, st.teb32, static_cast<u32>(getpid()), static_cast<u32>(gettid()), 1, 8, 8};
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &tbi, sizeof(tbi));
+            return st::SUCCESS;
+        }
+        if (cls == 9) {  // ThreadQuerySetWin32StartAddress (4 bytes)
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 4);
+            if (len < 4 || !is_writable_mem32(buf, 4)) return st::INFO_LENGTH_MISMATCH;
+            write_u32(buf, static_cast<u32>(process().image_base));
+            return st::SUCCESS;
+        }
+        if (cls == 0x0C || cls == 0x10 || cls == 0x12 || cls == 0x14) {
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 4);
+            if (len < 4 || !is_writable_mem32(buf, 4)) return st::INFO_LENGTH_MISMATCH;
+            write_u32(buf, cls == 0x0C ? 1u : 0u);
+            return st::SUCCESS;
+        }
+        if (cls == 0x11) {
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 1);
+            if (len < 1 || !is_writable_mem32(buf, 1)) return st::INFO_LENGTH_MISMATCH;
+            *reinterpret_cast<u8*>(static_cast<uintptr_t>(buf)) = 0;
+            return st::SUCCESS;
+        }
+        return st::INVALID_INFO_CLASS;
+    }
+    if (std::strcmp(name, "NtSetInformationThread") == 0) {
+        return st::SUCCESS;
     }
     if (std::strcmp(name, "NtSetInformationProcess") == 0) {
+        const u32 cls = arg32(r, sp, 1);
+        const u32 in = arg32(r, sp, 2);
+        const u32 len = arg32(r, sp, 3);
+        if (cls == 0x29) {  // ProcessThreadStackAllocation32: {u32 ReserveSize, u32 ZeroBits, u32 StackBaseOut}
+            if ((len != 12 && len != 20) || !is_writable_mem32(in, len)) return st::INFO_LENGTH_MISMATCH;
+            const u32 off = len - 12;
+            u64 base = 0, sz = read_u32(in + off);
+            VmPlacement where{};
+            where.highest = kWp81MaxUserAddress - 1;
+            NTSTATUS s = AddressSpace::get().allocate(base, sz, MEM_RESERVE, PAGE_READWRITE, where);
+            if (nt_success(s)) write_u32(in + off + 8, static_cast<u32>(base));
+            return s;
+        }
+        return st::SUCCESS;
+    }
+    if (std::strcmp(name, "NtCreateSymbolicLinkObject") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {
+            reinterpret_cast<u64>(h64),
+            arg32(r, sp, 1),
+            widen_oa(arg32(r, sp, 2)),
+            widen_ustr(arg32(r, sp, 3)),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtOpenMutant") == 0 ||
+        std::strcmp(name, "NtOpenSemaphore") == 0 ||
+        std::strcmp(name, "NtCreateKeyedEvent") == 0 ||
+        std::strcmp(name, "NtOpenKeyedEvent") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {
+            reinterpret_cast<u64>(h64),
+            arg32(r, sp, 1),
+            widen_oa(arg32(r, sp, 2)),
+            arg32(r, sp, 3),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtWaitForKeyedEvent") == 0 || std::strcmp(name, "NtReleaseKeyedEvent") == 0) {
         return call_nt64(name, {
             expand_handle(arg32(r, sp, 0)),
             arg32(r, sp, 1),
             arg32(r, sp, 2),
             arg32(r, sp, 3),
+        });
+    }
+    if (std::strcmp(name, "NtWaitForAlertByThreadId") == 0) {
+        return call_nt64(name, {arg32(r, sp, 0), arg32(r, sp, 1)});
+    }
+    if (std::strcmp(name, "NtAlertThreadByThreadId") == 0) {
+        return call_nt64(name, {arg32(r, sp, 0)});
+    }
+    if (std::strcmp(name, "NtCreatePort") == 0 || std::strcmp(name, "NtCreateWaitablePort") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {
+            reinterpret_cast<u64>(h64),
+            widen_oa(arg32(r, sp, 1)),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtAlpcCreatePort") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {
+            reinterpret_cast<u64>(h64),
+            widen_oa(arg32(r, sp, 1)),
+            arg32(r, sp, 2),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtOpenThreadToken") == 0) {
+        const u32 h_ptr = arg32(r, sp, 3);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), arg32(r, sp, 2), reinterpret_cast<u64>(h64)});
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtOpenThreadTokenEx") == 0) {
+        const u32 h_ptr = arg32(r, sp, 4);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), arg32(r, sp, 2), arg32(r, sp, 3), reinterpret_cast<u64>(h64)});
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtAdjustPrivilegesToken") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+            arg32(r, sp, 5),
+        });
+    }
+    if (std::strcmp(name, "NtQuerySecurityObject") == 0 || std::strcmp(name, "NtSetSecurityObject") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+        });
+    }
+    if (std::strcmp(name, "NtQueryLicenseValue") == 0) {
+        return call_nt64(name, {
+            widen_ustr(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+        });
+    }
+    if (std::strcmp(name, "NtDeleteValueKey") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0)), widen_ustr(arg32(r, sp, 1))});
+    }
+    if (std::strcmp(name, "NtFlushBuffersFile") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0)), narrow_iosb(arg32(r, sp, 1))});
+    }
+    if (std::strcmp(name, "NtQueryVolumeInformationFile") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            narrow_iosb(arg32(r, sp, 1)),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+        });
+    }
+    if (std::strcmp(name, "NtQueryWnfStateData") == 0 ||
+        std::strcmp(name, "NtQueryWnfStateNameInformation") == 0 ||
+        std::strcmp(name, "NtSubscribeWnfStateChange") == 0 ||
+        std::strcmp(name, "NtUpdateWnfStateData") == 0) {
+        return call_nt64(name, {
+            arg32(r, sp, 0), arg32(r, sp, 1), arg32(r, sp, 2),
+            arg32(r, sp, 3), arg32(r, sp, 4), arg32(r, sp, 5), arg32(r, sp, 6),
         });
     }
     if (std::strcmp(name, "NtRaiseHardError") == 0) {
@@ -982,7 +1491,7 @@ u32 dispatch_syscall32(u32 ssn, u32* r, u32 sp, Arm32State& st) {
         bool handled = false;
         NTSTATUS s = handle_known_wp81(slot.name, r, sp, st, handled);
         if (handled) {
-            if (g_verbose >= 1 && st.syscalls <= 200) {
+            if (g_verbose >= 1 && st.syscalls <= 400) {
                 std::fprintf(stderr, "[wp81-sys #%llu] ssn=0x%04x %s(r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x\n",
                              static_cast<unsigned long long>(st.syscalls), ssn, name, r[0], r[1], r[2], r[3], s);
                 std::fflush(stderr);

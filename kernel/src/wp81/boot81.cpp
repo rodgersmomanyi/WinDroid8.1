@@ -622,6 +622,8 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
     process().peb = peb32;
     process().peb32 = peb32;
     process().image_base = smss_base;
+    process().image_path = u"\\??\\C:\\Windows\\System32\\smss.exe";
+    process().command_line = u"smss.exe";
     if (t_self) t_self->teb = teb32;
     ke::start();
 
