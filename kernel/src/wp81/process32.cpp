@@ -222,18 +222,28 @@ NTSTATUS map_pe32_armnt(const std::string& host_path, u32& base_out, ImageInfo& 
     }
 
     const u32 img_size = round_up(info_out.size_of_image, 4096u);
-    u32 base = static_cast<u32>(info_out.image_base);
-    if (base < 0x10000 || static_cast<u64>(base) + img_size > kWp81MaxUserAddress) base = 0;
+    auto sec = std::make_shared<Section>();
+    sec->image = true;
+    sec->size = img_size;
+    sec->prot = PAGE_EXECUTE_READWRITE;
+    sec->img = info_out;
+    sec->host_path = host_path;
+    const std::u16string dos = host_to_dos(host_path);
+    sec->nt_path = dos.empty() ? widen(host_path) : dos_to_nt(dos);
 
-    s = alloc_guest32(base, img_size, PAGE_EXECUTE_READWRITE);
-    if (!nt_success(s)) {
-        base = 0;
-        s = alloc_guest32(base, img_size, PAGE_EXECUTE_READWRITE);
+    u64 at = static_cast<u32>(info_out.image_base);
+    if (at < 0x10000 || at + img_size > kWp81MaxUserAddress) at = 0;
+
+    s = AddressSpace::get().map_view(at, img_size, MEM_IMAGE, PAGE_EXECUTE_READWRITE, -1, 0, false, sec, 0x7FFFFFFFull);
+    if (!nt_success(s) && at != 0) {
+        at = 0;
+        s = AddressSpace::get().map_view(at, img_size, MEM_IMAGE, PAGE_EXECUTE_READWRITE, -1, 0, false, sec, 0x7FFFFFFFull);
     }
     if (!nt_success(s)) {
         ::close(fd);
         return s;
     }
+    const u32 base = static_cast<u32>(at);
 
     auto* dst = reinterpret_cast<u8*>(static_cast<uintptr_t>(base));
     std::memset(dst, 0, img_size);
