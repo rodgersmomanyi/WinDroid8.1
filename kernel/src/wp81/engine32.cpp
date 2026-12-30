@@ -12,6 +12,7 @@
 #include <dynarmic/interface/A32/a32.h>
 #include <dynarmic/interface/A32/config.h>
 #include <dynarmic/interface/A32/coprocessor.h>
+#include <dynarmic/interface/exclusive_monitor.h>
 
 #include "../log.hpp"
 #include "../vm.hpp"
@@ -24,6 +25,7 @@ using Dynarmic::HaltReason;
 namespace {
 
 constexpr size_t kWp81CodeCache = 64u << 20;
+Dynarmic::ExclusiveMonitor g_exclusive_monitor{64};
 
 struct Cp15Wp81 final : jit::Coprocessor {
     using CR = jit::CoprocReg;
@@ -254,6 +256,8 @@ int run_arm32_loop(Arm32State& st, u64 max_syscalls) {
     jit::UserConfig cfg{};
     cfg.callbacks = &mem;
     cfg.coprocessors[15] = cp15;
+    cfg.global_monitor = &g_exclusive_monitor;
+    cfg.processor_id = 0;
     cfg.arch_version = jit::ArchVersion::v8;
     cfg.define_unpredictable_behaviour = true;
     cfg.always_little_endian = true;
@@ -277,6 +281,7 @@ int run_arm32_loop(Arm32State& st, u64 max_syscalls) {
     cpu.Regs()[15] = st.r[15] & ~1u;
     cpu.SetCpsr((st.cpsr & 0xFE0FFC20u) | 0x30u);  // USR + Thumb
     cpu.SetFpscr(st.fpscr);
+    cpu.ClearExclusiveState();
 
     while (!st.terminated && !mem.faulted) {
         mem.svc_pending = false;
