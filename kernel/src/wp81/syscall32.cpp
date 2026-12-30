@@ -1704,6 +1704,46 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
         return s;
     }
+    if (std::strcmp(name, "NtAlpcSetInformation") == 0) {
+        const u64 port = expand_handle(arg32(r, sp, 0));
+        const u32 cls = arg32(r, sp, 1);
+        const u32 info32 = arg32(r, sp, 2);
+        const u32 len = arg32(r, sp, 3);
+        if (cls == 2) {  // AlpcAssociateCompletionPortInformation: 32-bit {u32 Key, u32 Port} -> 64-bit {u64 Key, u64 Port}
+            if (len < 8 || !info32 || !is_valid_mem32(info32, 8)) return st::INFO_LENGTH_MISMATCH;
+            auto* info64 = scratch.alloc<u64>(2);
+            if (!info64) return st::NO_MEMORY;
+            info64[0] = read_u32(info32);
+            info64[1] = expand_handle(read_u32(info32 + 4));
+            return call_nt64(name, {port, cls, reinterpret_cast<u64>(info64), 16});
+        }
+        return call_nt64(name, {port, cls, info32, len});
+    }
+    if (std::strcmp(name, "NtAlpcQueryInformation") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), arg32(r, sp, 2), arg32(r, sp, 3), arg32(r, sp, 4),
+        });
+    }
+    if (std::strcmp(name, "NtCreateProcessEx") == 0 || std::strcmp(name, "NtCreateProcess") == 0) {
+        PN_INFO("[wp81-spawn] %s(parent=0x%x section=0x%x flags=0x%x)",
+                name, arg32(r, sp, 3), arg32(r, sp, 5), arg32(r, sp, 4));
+        if (g_verbose >= 1) {
+            std::fprintf(stderr, "[wp81-spawn] %s(parent=0x%x section=0x%x flags=0x%x)\n",
+                         name, arg32(r, sp, 3), arg32(r, sp, 5), arg32(r, sp, 4));
+            std::fflush(stderr);
+        }
+        return st::NOT_IMPLEMENTED;
+    }
+    if (std::strcmp(name, "NtCreateThreadEx") == 0) {
+        PN_INFO("[wp81-spawn] NtCreateThreadEx(proc=0x%x start=0x%08x arg=0x%08x flags=0x%x)",
+                arg32(r, sp, 3), arg32(r, sp, 4), arg32(r, sp, 5), arg32(r, sp, 6));
+        if (g_verbose >= 1) {
+            std::fprintf(stderr, "[wp81-spawn] NtCreateThreadEx(proc=0x%x start=0x%08x arg=0x%08x flags=0x%x)\n",
+                         arg32(r, sp, 3), arg32(r, sp, 4), arg32(r, sp, 5), arg32(r, sp, 6));
+            std::fflush(stderr);
+        }
+        return st::NOT_IMPLEMENTED;
+    }
     if (std::strcmp(name, "NtOpenThreadToken") == 0) {
         const u32 h_ptr = arg32(r, sp, 3);
         auto* h64 = scratch.alloc<u64>(1);
