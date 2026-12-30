@@ -1225,8 +1225,31 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     }
     if (std::strcmp(name, "NtSetInformationObject") == 0 ||
         std::strcmp(name, "NtMakeTemporaryObject") == 0 ||
-        std::strcmp(name, "NtSetSystemInformation") == 0) {
+        std::strcmp(name, "NtMakePermanentObject") == 0 ||
+        std::strcmp(name, "NtCreatePagingFile") == 0 ||
+        std::strcmp(name, "NtSerializeBoot") == 0 ||
+        std::strcmp(name, "NtSetSystemInformation") == 0 ||
+        std::strcmp(name, "NtAlpcDisconnectPort") == 0 ||
+        std::strcmp(name, "NtAlpcCancelMessage") == 0 ||
+        std::strcmp(name, "NtAlpcImpersonateClientOfPort") == 0) {
         return st::SUCCESS;
+    }
+    if (std::strcmp(name, "NtDeleteFile") == 0) {
+        return call_nt64(name, {widen_oa(arg32(r, sp, 0))});
+    }
+    if (std::strcmp(name, "NtQueryEvent") == 0 || std::strcmp(name, "NtPowerInformation") == 0) {
+        return call_nt64(name, {
+            std::strcmp(name, "NtQueryEvent") == 0 ? expand_handle(arg32(r, sp, 0)) : static_cast<u64>(arg32(r, sp, 0)),
+            arg32(r, sp, 1), arg32(r, sp, 2), arg32(r, sp, 3), arg32(r, sp, 4),
+        });
+    }
+    if (std::strcmp(name, "NtResumeThread") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1)});
+    }
+    if (std::strcmp(name, "NtQueryDirectoryObject") == 0) {
+        const u32 ret_ptr = arg32(r, sp, 6);
+        if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 0);
+        return 0x8000001Au;  // STATUS_NO_MORE_ENTRIES
     }
     if (std::strcmp(name, "NtQuerySymbolicLinkObject") == 0) {
         const u32 target32 = arg32(r, sp, 1);

@@ -301,14 +301,23 @@ NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
     if (!root_dir.empty()) g_wp81_root = root_dir;
 
     u32 meta_base = 0;
-    NTSTATUS s = alloc_guest32(meta_base, 0x10000, PAGE_READWRITE);
+    NTSTATUS s = alloc_guest32(meta_base, 0x4000, PAGE_READWRITE);
     if (!nt_success(s)) return s;
 
     const u32 peb_addr = meta_base;
     const u32 teb_addr = meta_base + 0x1000;
-    const u32 params_addr = meta_base + 0x2000;
-    const u32 strings_addr = meta_base + 0x3000;
-    const u32 env_addr = meta_base + 0x5000;
+
+    // Allocate ProcessParameters in its own independent region so LdrpInitializeProcess can
+    // copy it onto the process heap and call NtFreeVirtualMemory(MEM_RELEASE) on the original!
+    // All embedded UNICODE_STRING buffers live inside [params_addr + 0x2B0, params_addr + Length)
+    // so relative pointer rebasing during heap relocation lands inside the copied block.
+    u32 params_addr = 0;
+    s = alloc_guest32(params_addr, 0x4000, PAGE_READWRITE);
+    if (!nt_success(s)) return s;
+
+    u32 env_addr = 0;
+    s = alloc_guest32(env_addr, 0x1000, PAGE_READWRITE);
+    if (!nt_success(s)) return s;
 
     u32 stack_base = 0;
     const u32 stack_size = 0x100000;  // 1 MB initial ARM32 stack
@@ -372,15 +381,13 @@ NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
     }
 
     auto* params = reinterpret_cast<RtlUserProcessParameters32*>(static_cast<uintptr_t>(params_addr));
-    std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(params_addr)), 0, 0x1000);
-    params->MaximumLength = 0x1000;
-    params->Length = 0x2A4;
+    std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(params_addr)), 0, 0x4000);
     params->Flags = 1;  // RTL_USER_PROCESS_PARAMETERS_NORMALIZED
 
     const std::u16string cur_dir = u"C:\\Windows\\System32\\";
     const std::u16string dll_path = u"C:\\Windows\\System32";
     const std::u16string win_title = u"smss.exe";
-    u32 sptr = strings_addr;
+    u32 sptr = params_addr + 0x2B0;
     write_ustring32(params_addr + offsetof(RtlUserProcessParameters32, CurrentDirectoryDosPath), sptr, cur_dir);
     sptr = (sptr + static_cast<u32>((cur_dir.size() + 2) * 2) + 7u) & ~7u;
     write_ustring32(params_addr + offsetof(RtlUserProcessParameters32, DllPath), sptr, dll_path);
@@ -390,8 +397,13 @@ NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
     write_ustring32(params_addr + offsetof(RtlUserProcessParameters32, CommandLine), sptr, cmdline);
     sptr = (sptr + static_cast<u32>((cmdline.size() + 2) * 2) + 7u) & ~7u;
     write_ustring32(params_addr + offsetof(RtlUserProcessParameters32, WindowTitle), sptr, win_title);
+    sptr = (sptr + static_cast<u32>((win_title.size() + 2) * 2) + 15u) & ~15u;
+    const u32 params_total = sptr - params_addr;
+    params->Length = params_total;
+    params->MaximumLength = params_total;
 
-    // Double-NUL-terminated UTF-16 initial environment block
+    // Double-NUL-terminated UTF-16 initial environment block (independent allocation)
+    std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(env_addr)), 0, 0x1000);
     static const char16_t* kEnvVars[] = {
         u"SystemRoot=C:\\Windows",
         u"SystemDrive=C:",
