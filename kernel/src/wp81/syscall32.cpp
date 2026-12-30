@@ -326,10 +326,12 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
                 total += seg.RegionSize;
                 a += seg.RegionSize;
             }
+            // In NT 6.3 (WP8.1), MEMORY_REGION_INFORMATION.RegionType stores the raw MEM_* type
+            // (MEM_IMAGE=0x01000000, MEM_MAPPED=0x00040000, MEM_PRIVATE=0x00020000), unlike Win10's 1/2/4 bitmask.
             MemRegion32 mr{
                 static_cast<u32>(mi.AllocationBase),
                 mi.AllocationProtect,
-                mi.Type == MEM_PRIVATE ? 1u : mi.Type == MEM_MAPPED ? 2u : 4u,
+                mi.Type,
                 static_cast<u32>(total),
                 static_cast<u32>(total),
             };
