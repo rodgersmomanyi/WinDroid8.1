@@ -205,6 +205,25 @@ class Windows(private val context: Context) {
         return sig == "SignedImage " || sig == "ImageFlash  "
     }
 
+    /**
+     * Scans the app's external files directory (`/sdcard/Android/data/<pkg>/files/`, which needs no
+     * Android storage permissions) for a valid Lumia `.ffu` recovery image so users or setup scripts
+     * can drop an `.ffu` there for automatic zero-copy extraction and boot.
+     */
+    fun externalFfu(): File? {
+        val dir = context.getExternalFilesDir(null) ?: return null
+        val candidates = dir.listFiles { f ->
+            f.isFile && f.name.endsWith(".ffu", ignoreCase = true) && f.length() >= 16L
+        }?.sortedByDescending { it.lastModified() } ?: return null
+        for (f in candidates) {
+            val ok = runCatching {
+                RandomAccessFile(f, "r").channel.use { ch -> isFfuHeader(ch) }
+            }.getOrDefault(false)
+            if (ok) return f
+        }
+        return null
+    }
+
     /** Release tag and relative asset path on GitHub Releases for this APK build. */
     val imageTag: String = BuildConfig.IMAGE_TAG
     val imageAsset: String = BuildConfig.IMAGE_ASSET
@@ -243,6 +262,7 @@ class Windows(private val context: Context) {
      * there. If it does not come, something has gone wrong, and the device is kept awake for that no longer.
      */
     fun settingUp(): Boolean {
+        if (isWp81Drive() && isImageInstalled()) return false
         val config = File(drive, "Windows/System32/config")
         if (firstStart() != FirstStart.DONE) return true
         if (File(config, "POCKETNT.APPS").isFile) return false
@@ -266,7 +286,7 @@ class Windows(private val context: Context) {
     }
 
     /** Whether Windows cannot start before a pack is downloaded or imported. */
-    fun lacksPack() = !packed && !chosen.isFile && !chosenFfu.isFile && ask() != Ask.UPDATE
+    fun lacksPack() = !packed && !chosen.isFile && !chosenFfu.isFile && externalFfu() == null && ask() != Ask.UPDATE
 
     /** Tag of the currently unpacked image, or null if installed by an older app before tag tracking existed. */
     fun installedImageTag(): String? =
@@ -772,13 +792,18 @@ class Windows(private val context: Context) {
      * as that cannot be said.
      */
     fun unpack(started: (Process) -> Unit, progress: (Work, Float?) -> Unit) {
-        if (!packed && chosenFfu.isFile) {
+        val ffuSource = when {
+            !packed && chosenFfu.isFile -> chosenFfu
+            !packed && !isImageInstalled() -> externalFfu()
+            else -> null
+        }
+        if (ffuSource != null) {
             progress(Work.UNPACK, null)
             files.mkdirs()
             drive.deleteRecursively()
             drive.mkdirs()
             val process = ProcessBuilder(
-                listOf(ffuExtractor, "extract", chosenFfu.path, drive.path, "--partition", "MainOS"),
+                listOf(ffuExtractor, "extract", ffuSource.path, drive.path, "--partition", "MainOS"),
             ).redirectError(unpackLog).start()
             started(process)
             var lastError: String? = null
@@ -795,13 +820,18 @@ class Windows(private val context: Context) {
                 }
             }
             val code = process.waitFor()
-            if (code != 0) throw IOException(lastError ?: context.getString(R.string.unpack_ended, code))
+            if (code != 0) {
+                val detail = lastError ?: tail(unpackLog, 400).trim().ifEmpty { null }
+                throw IOException(detail ?: context.getString(R.string.unpack_ended, code))
+            }
             runCatching { wp81Marker.writeText("wp81-ffu\n") }
             runCatching { File(files, ".w10m-image").writeText("wp81-ffu\n") }
             runCatching { installedTagFile.writeText("wp81-ffu") }
             runCatching { installedSha256File.delete() }
-            chosenFfu.delete()
-            chosenTag.delete()
+            if (ffuSource == chosenFfu) {
+                chosenFfu.delete()
+                chosenTag.delete()
+            }
             return
         }
         val (pack, at, size) = if (packed) {
