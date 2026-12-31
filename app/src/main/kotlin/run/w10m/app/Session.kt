@@ -293,10 +293,7 @@ class Session private constructor(private val context: Context) : Link.Listener 
         if (!windows.packed) {
             val cutOff = windows.copyCutOff()
             if (cutOff) return choose(context.getString(R.string.pack_cut_off))
-            if (windows.lacksPack()) {
-                if (!autoDownloadAttempted) return fetch()
-                return choose(null)
-            }
+            if (windows.lacksPack()) return choose(null)
             if (windows.hasImageUpdate()) return choose(null)
         }
         if (!despite && !windows.limit.lifted()) {

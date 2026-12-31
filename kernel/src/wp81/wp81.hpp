@@ -222,6 +222,10 @@ u32 last_ssn();
 void set_last_guest_pc(u32 pc);
 void set_last_ssn(u32 ssn);
 
+using StatusHook = void (*)(const char* headline, const char* line);
+void set_status_hook(StatusHook fn);
+void notify_boot_status(const char* headline, const char* line);
+
 // ---- Pure-ARM32 Dynarmic engine (engine32.cpp) ------------------------------------------------
 
 // Executes Thumb-2/ARM32 code starting at st.r[15] until termination or unrecoverable fault.

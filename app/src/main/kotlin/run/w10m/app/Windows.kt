@@ -752,6 +752,7 @@ class Windows(private val context: Context) {
     fun tidy() {
         if (firstStart() == FirstStart.DONE) {
             chosen.delete()
+            chosenFfu.delete()
             chosenTag.delete()
             chosenSha256.delete()
         }
@@ -786,7 +787,7 @@ class Windows(private val context: Context) {
                 val m = doneRegex.find(line)
                 if (m != null) {
                     val count = m.groupValues[1].toFloatOrNull() ?: 0f
-                    progress(Work.UNPACK, (count / 6000f).coerceIn(0f, 0.99f))
+                    progress(Work.UNPACK, (count / 14500f).coerceIn(0f, 0.99f))
                 } else if (line.startsWith("DONE")) {
                     progress(Work.UNPACK, 1f)
                 } else if (line.contains("error", ignoreCase = true)) {
@@ -894,6 +895,7 @@ class Windows(private val context: Context) {
      * When [force] is true (Settings -> Pre-compile), recompiles every 32-bit module from scratch.
      */
     fun precompileAot(force: Boolean = false, started: (Process) -> Unit, progress: (done: Float?, detail: String?, counter: String?) -> Unit) {
+        if (isWp81Drive()) return
         syncOverlay()
         if (!force && !autoCompileAot) return
         val kernel = File(libraries, "libpocketnt.so")
@@ -974,8 +976,11 @@ class Windows(private val context: Context) {
 
     /** Boots the phone. The kernel serves its screen on the abstract socket `socket`; see [Link]. */
     fun startKernel(socket: String, width: Int, height: Int, refreshHz: Int = 60): Process {
-        patchXboxConfig()
-        syncOverlay()
+        val wp81 = isWp81Drive()
+        if (!wp81) {
+            patchXboxConfig()
+            syncOverlay()
+        }
         kernelLog.renameTo(File(context.filesDir, "kernel.last.log")) // what a restart was for
         started = System.currentTimeMillis()
         val limited = !limit.lifted()
@@ -984,7 +989,7 @@ class Windows(private val context: Context) {
             File(libraries, "libpocketnt.so").path,
             "--root", drive.path, "--log", kernelLog.path,
         )
-        if (isWp81Drive()) cmd += "--wp81"
+        if (wp81) cmd += "--wp81"
         if (verboseLog) cmd += "-v"
         cmd += listOf("--no-console", "--session", socket, "--boot")
         return ProcessBuilder(cmd).directory(context.filesDir).redirectErrorStream(true).redirectOutput(ProcessBuilder.Redirect.appendTo(kernelLog)).apply {
@@ -1158,6 +1163,7 @@ class Windows(private val context: Context) {
      *   forcing ActivationPolicy back to 0 (PM_ACTIVATION_POLICY_RESUME) without changing WP 7.1 quirk mode.
      */
     fun enableWp7FastAppSwitching() {
+        if (isWp81Drive()) return
         val dbFile = listOf("Data", "ProgramData", "Microsoft", "Windows", "AppRepository", "StateRepository-Machine.srd")
             .fold(drive as File?) { at, seg ->
                 at?.listFiles()?.firstOrNull { it.name.equals(seg, ignoreCase = true) }

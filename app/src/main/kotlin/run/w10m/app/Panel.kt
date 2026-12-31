@@ -173,17 +173,27 @@ class Panel(activity: Activity, private val look: Look, private val session: Ses
                 write(hint, c.getString(if (session.goesOn) R.string.closing_then else R.string.closing_hint))
             }
             is Session.State.Choose -> {
-                write(title, c.getString(if (s.wrong != null) R.string.ask_wrong else s.ask.title))
-                write(hint, s.wrong ?: c.getString(s.ask.text, session.windows.imageTag))
-                val what = when {
-                    session.windows.downloaded() > 0 -> R.string.download_go_on
-                    s.wrong != null -> R.string.retry
-                    s.ask == Windows.Ask.UPDATE -> R.string.download_update
-                    else -> R.string.download_image
+                val openToolbox: () -> Unit = {
+                    c.startActivity(android.content.Intent(c, tech.rtmhd.windroid81.metro.MetroHomeActivity::class.java))
                 }
-                button(first, what, session::download)
-                button(second, R.string.pick, import)
-                if (!session.windows.lacksPack()) button(third, R.string.skip_update, session::skipImageUpdate)
+                if (session.windows.lacksPack() && session.windows.downloaded() == 0L) {
+                    write(title, c.getString(if (s.wrong != null) R.string.ask_wrong else R.string.ask_install))
+                    write(hint, s.wrong ?: c.getString(R.string.ask_install_text))
+                    button(first, R.string.import_wp81, import)
+                    button(second, R.string.open_toolbox, openToolbox)
+                } else {
+                    write(title, c.getString(if (s.wrong != null) R.string.ask_wrong else s.ask.title))
+                    write(hint, s.wrong ?: c.getString(s.ask.text, session.windows.imageTag))
+                    val what = when {
+                        session.windows.downloaded() > 0 -> R.string.download_go_on
+                        s.wrong != null -> R.string.retry
+                        s.ask == Windows.Ask.UPDATE -> R.string.download_update
+                        else -> R.string.download_image
+                    }
+                    button(first, what, session::download)
+                    button(second, R.string.pick, import)
+                    if (!session.windows.lacksPack()) button(third, R.string.skip_update, session::skipImageUpdate)
+                }
             }
             is Session.State.Failed -> {
                 write(title, c.getString(R.string.failed))

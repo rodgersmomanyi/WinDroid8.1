@@ -32,6 +32,7 @@ std::atomic<bool> g_active{false};
 std::atomic<u64> g_total_syscalls{0};
 std::atomic<u32> g_last_guest_pc{0};
 std::atomic<u32> g_last_ssn{0xFFFFFFFFu};
+std::atomic<StatusHook> g_status_hook{nullptr};
 
 struct Slot32 {
     const char* name = nullptr;
@@ -382,6 +383,12 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         std::strcmp(name, "NtCloseObjectAuditAlarm") == 0 ||
         std::strcmp(name, "NtOpenObjectAuditAlarm") == 0 ||
         std::strcmp(name, "NtTraceEvent") == 0) {
+        if (std::strcmp(name, "NtInitializeRegistry") == 0) {
+            static std::atomic<bool> s_reported{false};
+            if (!s_reported.exchange(true)) {
+                notify_boot_status("SMSS.EXE LIVE", "SYSTEM REGISTRY INITIALIZED");
+            }
+        }
         return st::SUCCESS;
     }
 
@@ -1799,6 +1806,12 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             arg32(r, sp, 2),
         });
         if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        if (nt_success(s)) {
+            static std::atomic<bool> s_reported{false};
+            if (!s_reported.exchange(true)) {
+                notify_boot_status("SMSS.EXE LIVE", "CREATED \\SMAPIPORT (ALPC)");
+            }
+        }
         return s;
     }
     if (std::strcmp(name, "NtAlpcSetInformation") == 0) {
@@ -1812,7 +1825,14 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             if (!info64) return st::NO_MEMORY;
             info64[0] = read_u32(info32);
             info64[1] = expand_handle(read_u32(info32 + 4));
-            return call_nt64(name, {port, cls, reinterpret_cast<u64>(info64), 16});
+            NTSTATUS s = call_nt64(name, {port, cls, reinterpret_cast<u64>(info64), 16});
+            if (nt_success(s)) {
+                static std::atomic<bool> s_reported{false};
+                if (!s_reported.exchange(true)) {
+                    notify_boot_status("WP8.1 SMSS.EXE LIVE", "9 KNOWNDLLS MAPPED - SMAPIPORT ACTIVE");
+                }
+            }
+            return s;
         }
         return call_nt64(name, {port, cls, info32, len});
     }
@@ -1941,6 +1961,12 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             cmd_str = read_u32_str(pp_addr + offsetof(RtlUserProcessParameters32, CommandLine));
         }
         PN_INFO("[wp81-spawn] NtCreateUserProcess image=\"%s\" cmd=\"%s\"", img_str.c_str(), cmd_str.c_str());
+        {
+            static std::atomic<bool> s_reported{false};
+            if (!s_reported.exchange(true)) {
+                notify_boot_status("SMSS.EXE LIVE", "BOOTEXECUTE: BOOTPREP.EXE");
+            }
+        }
         if (g_verbose >= 1) {
             std::fprintf(stderr, "[wp81-spawn] NtCreateUserProcess image=\"%s\" cmd=\"%s\"\n", img_str.c_str(), cmd_str.c_str());
             std::fflush(stderr);
@@ -1984,6 +2010,12 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             st.r[15] = p[16];
             st.cpsr = p[17];
             st.context_replaced = true;
+            {
+                static std::atomic<bool> s_reported{false};
+                if (!s_reported.exchange(true)) {
+                    notify_boot_status("SMSS.EXE RUNNING", "LDRINITIALIZETHUNK COMPLETE -> SMSS.EXE");
+                }
+            }
             return st.r[0];
         }
         return st::ACCESS_VIOLATION;
@@ -2001,6 +2033,12 @@ u32 last_guest_pc() { return g_last_guest_pc.load(std::memory_order_relaxed); }
 u32 last_ssn() { return g_last_ssn.load(std::memory_order_relaxed); }
 void set_last_guest_pc(u32 pc) { g_last_guest_pc.store(pc, std::memory_order_relaxed); }
 void set_last_ssn(u32 ssn) { g_last_ssn.store(ssn, std::memory_order_relaxed); }
+
+void set_status_hook(StatusHook fn) { g_status_hook.store(fn, std::memory_order_release); }
+void notify_boot_status(const char* headline, const char* line) {
+    StatusHook fn = g_status_hook.load(std::memory_order_acquire);
+    if (fn && headline && line) fn(headline, line);
+}
 
 void bind_manual_syscall32(u32 ssn, const char* name) {
     if (ssn >= 0x4000 || !name) return;

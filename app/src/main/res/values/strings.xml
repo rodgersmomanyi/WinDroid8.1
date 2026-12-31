@@ -1,7 +1,7 @@
 <resources>
     <string name="app_name" translatable="false">WinDroid8.1</string>
-    <string name="ask_install">Install Windows</string>
-    <string name="ask_install_text">Download Windows 10 Mobile %1$s, or import a Lumia Windows Phone 8.1 .ffu / windows.w10p file.</string>
+    <string name="ask_install">Import Windows Phone 8.1 image</string>
+    <string name="ask_install_text">Select a Lumia Windows Phone 8.1 recovery image (.ffu) — e.g. Lumia 930 or 1520 — or a .w10p pack to extract and boot natively.</string>
     <string name="ask_repair">Windows has to be repaired</string>
     <string name="ask_repair_text">It was cut off during its first start or an update and cannot go on from there. Download the system image %1$s again or import a local file; Windows starts as soon as it is repaired.</string>
     <string name="ask_update">A new system image is there</string>
@@ -13,6 +13,8 @@
     <string name="cancel_download">Cancel download</string>
     <string name="skip_update">Start without updating</string>
     <string name="pick">Import local image file</string>
+    <string name="import_wp81">Import Lumia .ffu / .w10p</string>
+    <string name="open_toolbox">Open WinDroid8.1 Toolbox</string>
     <string name="pack_wrong">This file is not a Windows pack, or it is not complete.</string>
     <string name="pack_cut_off">The file was not copied to its end. Please choose it again.</string>
     <string name="pack_damaged">The Windows pack is damaged. Download it again or import another local file.</string>

@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -689,15 +690,37 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
     BootDisplay fb;
     const bool has_fb = fb.start(session_socket, 1440, 2560);
     std::vector<std::string> log_lines;
+    std::mutex log_mu;
     auto push_line = [&](const std::string& headline, const std::string& line) {
         PN_INFO("[wp81] %s", line.c_str());
         if (session_socket.empty()) {
             std::fprintf(stderr, "[wp81] %s\n", line.c_str());
             std::fflush(stderr);
         }
-        log_lines.push_back(line);
-        if (log_lines.size() > 20) log_lines.erase(log_lines.begin());
-        if (has_fb) fb.set_status(headline, log_lines);
+        std::vector<std::string> snapshot;
+        {
+            std::lock_guard<std::mutex> lk(log_mu);
+            log_lines.push_back(line);
+            if (log_lines.size() > 20) log_lines.erase(log_lines.begin());
+            snapshot = log_lines;
+        }
+        if (has_fb) fb.set_status(headline, snapshot);
+    };
+
+    static std::mutex s_hook_mu;
+    static std::function<void(const char*, const char*)> s_hook_fn;
+    {
+        std::lock_guard<std::mutex> lk(s_hook_mu);
+        s_hook_fn = [&](const char* h, const char* l) { push_line(h, l); };
+    }
+    set_status_hook([](const char* h, const char* l) {
+        std::lock_guard<std::mutex> lk(s_hook_mu);
+        if (s_hook_fn) s_hook_fn(h, l);
+    });
+    auto clear_hook = [&]() {
+        set_status_hook(nullptr);
+        std::lock_guard<std::mutex> lk(s_hook_mu);
+        s_hook_fn = nullptr;
     };
 
     push_line("INIT POCKETNT SUBSYSTEMS", "INITIALIZING SESSION & ADDRESS SPACE");
@@ -712,6 +735,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
     if (!info.is_wp81) {
         push_line("NO WP8.1 MAINOS DETECTED", "EXPECTED ARMNT 0x01C4 NT 6.3");
         push_line("NO WP8.1 MAINOS DETECTED", "IMPORT A LUMIA .FFU IMAGE");
+        clear_hook();
         if (has_fb) fb.wait_until_shutdown();
         _exit(10);
     }
@@ -738,6 +762,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
     const std::string smss_path = find_sys32_file_icase(root_dir, "smss.exe");
     if (smss_path.empty()) {
         push_line("SMSS.EXE MISSING", "CHECK MAINOS WINDOWS/SYSTEM32");
+        clear_hook();
         if (has_fb) fb.wait_until_shutdown();
         _exit(11);
     }
@@ -749,6 +774,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
         char buf[96];
         std::snprintf(buf, sizeof(buf), "SMSS MAP FAILED: 0x%08X", s);
         push_line("BOOT FAILED", buf);
+        clear_hook();
         if (has_fb) fb.wait_until_shutdown();
         _exit(12);
     }
@@ -762,6 +788,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
         char buf[96];
         std::snprintf(buf, sizeof(buf), "PEB32/TEB32 FAILED: 0x%08X", s);
         push_line("BOOT FAILED", buf);
+        clear_hook();
         if (has_fb) fb.wait_until_shutdown();
         _exit(13);
     }
@@ -821,6 +848,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
     }
     push_line(rc == 0 ? "SMSS EXITED" : "BRING-UP PAUSED", "OPEN SETTINGS FOR KERNEL LOG");
 
+    clear_hook();
     if (has_fb) fb.wait_until_shutdown();
     _exit(rc);
 }
