@@ -5,6 +5,7 @@
 #include <sys/auxv.h>
 #include <time.h>
 
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -26,6 +27,7 @@ namespace {
 
 constexpr size_t kWp81CodeCache = 64u << 20;
 Dynarmic::ExclusiveMonitor g_exclusive_monitor{64};
+std::atomic<u32> g_next_cpu_id{0};
 
 struct Cp15Wp81 final : jit::Coprocessor {
     using CR = jit::CoprocReg;
@@ -257,7 +259,7 @@ int run_arm32_loop(Arm32State& st, u64 max_syscalls) {
     cfg.callbacks = &mem;
     cfg.coprocessors[15] = cp15;
     cfg.global_monitor = &g_exclusive_monitor;
-    cfg.processor_id = 0;
+    cfg.processor_id = g_next_cpu_id.fetch_add(1, std::memory_order_relaxed) % 64u;
     cfg.arch_version = jit::ArchVersion::v8;
     cfg.define_unpredictable_behaviour = true;
     cfg.always_little_endian = true;

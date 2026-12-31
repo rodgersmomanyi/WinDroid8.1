@@ -1299,11 +1299,21 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         return call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1)});
     }
     if (std::strcmp(name, "NtWaitForSingleObject") == 0) {
+        if (g_verbose >= 1 && st.syscalls <= 600) {
+            std::fprintf(stderr, "[wp81-wait #%llu] NtWaitForSingleObject(h=%08x alert=%u timeout=%08x)\n",
+                         static_cast<unsigned long long>(st.syscalls), arg32(r, sp, 0), arg32(r, sp, 1), arg32(r, sp, 2));
+            std::fflush(stderr);
+        }
         return call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), arg32(r, sp, 2)});
     }
     if (std::strcmp(name, "NtWaitForMultipleObjects") == 0) {
         const u32 count = arg32(r, sp, 0);
         const u32 arr32 = arg32(r, sp, 1);
+        if (g_verbose >= 1 && st.syscalls <= 600) {
+            std::fprintf(stderr, "[wp81-wait #%llu] NtWaitForMultipleObjects(count=%u arr=%08x type=%u timeout=%08x)\n",
+                         static_cast<unsigned long long>(st.syscalls), count, arr32, arg32(r, sp, 2), arg32(r, sp, 4));
+            std::fflush(stderr);
+        }
         if (count == 0 || count > 64 || !is_valid_mem32(arr32, count * 4)) return st::INVALID_PARAMETER;
         auto* arr64 = scratch.alloc<u64>(count);
         if (!arr64) return st::NO_MEMORY;
@@ -1663,11 +1673,81 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), arg32(r, sp, 2), arg32(r, sp, 3), arg32(r, sp, 4),
         });
     }
+    if (std::strcmp(name, "NtRemoveIoCompletion") == 0) {
+        auto* key64 = scratch.alloc<u64>(1);
+        auto* apc64 = scratch.alloc<u64>(1);
+        auto* iosb64 = scratch.alloc<u64>(2);
+        if (!key64 || !apc64 || !iosb64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            reinterpret_cast<u64>(key64),
+            reinterpret_cast<u64>(apc64),
+            reinterpret_cast<u64>(iosb64),
+            arg32(r, sp, 4),
+        });
+        if (s == st::SUCCESS) {
+            const u32 kp = arg32(r, sp, 1), ap = arg32(r, sp, 2), ip = arg32(r, sp, 3);
+            if (kp && is_writable_mem32(kp, 4)) write_u32(kp, static_cast<u32>(*key64));
+            if (ap && is_writable_mem32(ap, 4)) write_u32(ap, static_cast<u32>(*apc64));
+            if (ip && is_writable_mem32(ip, 8)) {
+                write_u32(ip, static_cast<u32>(iosb64[0]));
+                write_u32(ip + 4, static_cast<u32>(iosb64[1]));
+            }
+        }
+        return s;
+    }
+    if (std::strcmp(name, "NtRemoveIoCompletionEx") == 0) {
+        const u32 out32 = arg32(r, sp, 1);
+        const u32 count = std::min<u32>(std::max<u32>(1, arg32(r, sp, 2)), 64u);
+        const u32 removed_ptr = arg32(r, sp, 3);
+        auto* out64 = scratch.alloc<u64>(count * 4);
+        auto* rem = scratch.alloc<u32>(1);
+        if (!out64 || !rem) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            reinterpret_cast<u64>(out64),
+            count,
+            reinterpret_cast<u64>(rem),
+            arg32(r, sp, 4),
+            arg32(r, sp, 5),
+        });
+        if (s == st::SUCCESS) {
+            const u32 n = std::min(*rem, count);
+            for (u32 i = 0; i < n; ++i) {
+                const u32 dst = out32 + i * 16;
+                if (is_writable_mem32(dst, 16)) {
+                    write_u32(dst + 0, static_cast<u32>(out64[i * 4 + 0]));
+                    write_u32(dst + 4, static_cast<u32>(out64[i * 4 + 1]));
+                    write_u32(dst + 8, static_cast<u32>(out64[i * 4 + 2]));
+                    write_u32(dst + 12, static_cast<u32>(out64[i * 4 + 3]));
+                }
+            }
+            if (removed_ptr && is_writable_mem32(removed_ptr, 4)) write_u32(removed_ptr, n);
+        }
+        return s;
+    }
     if (std::strcmp(name, "NtCreateWorkerFactory") == 0) {
-        // Return a placeholder WorkerFactory handle so ntdll threadpool init succeeds without spawning
-        // a 64-bit native host thread on an ARM32 StartRoutine.
+        // Store ARM32 worker factory metadata so NtReleaseWorkerFactoryWorker / SetInfo can spawn
+        // real ARM32 Dynarmic worker threads on demand.
+        struct Wp81WorkerFactory : Object {
+            Wp81WorkerFactory() : Object(ObjType::WorkerFactory) {}
+            u64 port_handle = 0;
+            u32 start_routine = 0;
+            u32 start_param = 0;
+            u32 stack_reserve = 0;
+            std::atomic<u32> workers{0};
+            std::atomic<u32> pending_releases{0};
+            std::mutex mu;
+            std::condition_variable cv;
+        };
+        auto f = std::make_shared<Wp81WorkerFactory>();
+        f->kind = "wp81_wf";
+        f->port_handle = expand_handle(arg32(r, sp, 3));
+        f->start_routine = arg32(r, sp, 5);
+        f->start_param = arg32(r, sp, 6);
+        f->stack_reserve = arg32(r, sp, 8);
         const u32 h_ptr = arg32(r, sp, 0);
-        const u64 h = handles().insert(std::make_shared<Generic>(ObjType::WorkerFactory), arg32(r, sp, 1));
+        const u64 h = handles().insert(f, arg32(r, sp, 1));
         if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(h));
         return st::SUCCESS;
     }
@@ -1677,6 +1757,17 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         std::strcmp(name, "NtWorkerFactoryWorkerReady") == 0 ||
         std::strcmp(name, "NtNotifyChangeSession") == 0) {
         return st::SUCCESS;
+    }
+    if (std::strcmp(name, "NtCreateThreadEx") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        const u32 start = arg32(r, sp, 4);
+        const u32 param = arg32(r, sp, 5);
+        const u32 flags = arg32(r, sp, 6);
+        const u32 stack_res = arg32(r, sp, 9);
+        u64 h = 0;
+        NTSTATUS s = spawn_arm32_thread(start, param, stack_res, flags, &h);
+        if (nt_success(s) && h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(h));
+        return s;
     }
     if (std::strcmp(name, "NtCreatePort") == 0 || std::strcmp(name, "NtCreateWaitablePort") == 0) {
         const u32 h_ptr = arg32(r, sp, 0);
@@ -1730,16 +1821,6 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         if (g_verbose >= 1) {
             std::fprintf(stderr, "[wp81-spawn] %s(parent=0x%x section=0x%x flags=0x%x)\n",
                          name, arg32(r, sp, 3), arg32(r, sp, 5), arg32(r, sp, 4));
-            std::fflush(stderr);
-        }
-        return st::NOT_IMPLEMENTED;
-    }
-    if (std::strcmp(name, "NtCreateThreadEx") == 0) {
-        PN_INFO("[wp81-spawn] NtCreateThreadEx(proc=0x%x start=0x%08x arg=0x%08x flags=0x%x)",
-                arg32(r, sp, 3), arg32(r, sp, 4), arg32(r, sp, 5), arg32(r, sp, 6));
-        if (g_verbose >= 1) {
-            std::fprintf(stderr, "[wp81-spawn] NtCreateThreadEx(proc=0x%x start=0x%08x arg=0x%08x flags=0x%x)\n",
-                         arg32(r, sp, 3), arg32(r, sp, 4), arg32(r, sp, 5), arg32(r, sp, 6));
             std::fflush(stderr);
         }
         return st::NOT_IMPLEMENTED;

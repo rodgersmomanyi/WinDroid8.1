@@ -241,7 +241,10 @@ NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
                           u32& peb_out, u32& teb_out, u32& stack_top_out,
                           const std::string& root_dir = {});
 
-// ---- Entry points (boot81.cpp) ----------------------------------------------------------------
+// ---- Entry points & threading (boot81.cpp) ----------------------------------------------------
+
+void set_runtime_entry_info(u32 ntdll_base, u32 ldr_init_thunk, u32 rtl_user_thread_start, u32 peb32);
+NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserve, u32 create_flags, u64* handle_out);
 
 int run_selftest();
 int probe_pe(const std::string& root_dir, const std::string& pe_path, const std::vector<std::string>& args);

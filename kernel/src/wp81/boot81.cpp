@@ -364,7 +364,124 @@ void init_pocketnt_for_wp81(const std::string& root_dir) {
     timezone_init();
 }
 
+std::atomic<u32> g_rt_ntdll_base{0};
+std::atomic<u32> g_rt_ldr_init{0};
+std::atomic<u32> g_rt_rtl_start{0};
+std::atomic<u32> g_rt_peb32{0};
+std::atomic<u32> g_next_wp81_tid{0x1004u};
+
 }  // namespace
+
+void set_runtime_entry_info(u32 ntdll_base, u32 ldr_init_thunk, u32 rtl_user_thread_start, u32 peb32) {
+    g_rt_ntdll_base.store(ntdll_base, std::memory_order_relaxed);
+    g_rt_ldr_init.store(ldr_init_thunk, std::memory_order_relaxed);
+    g_rt_rtl_start.store(rtl_user_thread_start, std::memory_order_relaxed);
+    g_rt_peb32.store(peb32, std::memory_order_relaxed);
+}
+
+NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserve, u32 /*create_flags*/, u64* handle_out) {
+    const u32 ntdll_base = g_rt_ntdll_base.load(std::memory_order_relaxed);
+    const u32 ldr_init = g_rt_ldr_init.load(std::memory_order_relaxed);
+    const u32 rtl_start = g_rt_rtl_start.load(std::memory_order_relaxed);
+    const u32 peb32 = g_rt_peb32.load(std::memory_order_relaxed);
+    if (!start_routine || !peb32) return st::INVALID_PARAMETER;
+
+    u32 teb_addr = 0;
+    NTSTATUS s = alloc_guest32(teb_addr, 0x2000, PAGE_READWRITE);
+    if (!nt_success(s)) return s;
+
+    const u32 stack_sz = std::max<u32>(0x80000u, std::min<u32>(stack_reserve ? stack_reserve : 0x80000u, 0x100000u));
+    u32 stack_base = 0;
+    s = alloc_guest32(stack_base, stack_sz, PAGE_READWRITE);
+    if (!nt_success(s)) return s;
+    const u32 stack_top = (stack_base + stack_sz - 0x100u) & ~7u;
+
+    const u32 pid32 = static_cast<u32>(getpid());
+    const u32 tid32 = g_next_wp81_tid.fetch_add(4, std::memory_order_relaxed);
+
+    auto put_u32 = [](u32 addr, u32 v) {
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(addr)), &v, 4);
+    };
+    auto put_u16 = [](u32 addr, u16 v) {
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(addr)), &v, 2);
+    };
+
+    auto* teb = reinterpret_cast<Teb32*>(static_cast<uintptr_t>(teb_addr));
+    std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(teb_addr)), 0, 0x1000);
+    teb->ExceptionList = 0xFFFFFFFFu;
+    teb->StackBase = stack_base + stack_sz;
+    teb->StackLimit = stack_base;
+    teb->Self = teb_addr;
+    teb->ClientId.UniqueProcess = pid32;
+    teb->ClientId.UniqueThread = tid32;
+    teb->ProcessEnvironmentBlock = peb32;
+    teb->CurrentLocale = 0x0409u;
+    const u32 act_cache = teb_addr + 0x184 + 4;
+    put_u32(act_cache, act_cache);
+    put_u32(act_cache + 4, act_cache);
+    put_u32(teb_addr + 0x184 + 0x0C, 2u);
+    put_u32(teb_addr + 0x1A8, teb_addr + 0x184);
+    put_u32(teb_addr + 0x1D4, 0x4D8u);
+    put_u32(teb_addr + 0x6B4, pid32);
+    put_u32(teb_addr + 0x6B8, tid32);
+    put_u16(teb_addr + 0xBF8 + 2, 261 * 2);
+    put_u32(teb_addr + 0xBF8 + 4, teb_addr + 0xC00);
+    put_u32(teb_addr + 0xE0C, stack_base);
+
+    auto th = std::make_shared<Thread>();
+    th->tid = tid32;
+    th->teb = teb_addr;
+    th->start = start_routine;
+    th->param = start_param;
+    const u64 h = handles().insert(th, 0x1FFFFFu);
+    register_thread(th);
+    if (handle_out) *handle_out = h;
+
+    PN_INFO("[wp81-thread] spawning tid=0x%x start=0x%08x param=0x%08x teb=0x%08x",
+            tid32, start_routine, start_param, teb_addr);
+    if (g_verbose >= 1) {
+        std::fprintf(stderr, "[wp81-thread] spawning tid=0x%x start=0x%08x param=0x%08x teb=0x%08x\n",
+                     tid32, start_routine, start_param, teb_addr);
+        std::fflush(stderr);
+    }
+
+    std::thread([th, start_routine, start_param, ntdll_base, ldr_init, rtl_start, peb32, teb_addr, stack_top]() {
+        t_self = th.get();
+        Arm32State st{};
+        st.tpidrurw = teb_addr;
+        st.peb32 = peb32;
+        st.teb32 = teb_addr;
+        if (ldr_init && rtl_start && ntdll_base) {
+            const u32 ctx_addr = (stack_top - 0x200u) & ~7u;
+            auto* ctx = reinterpret_cast<u32*>(static_cast<uintptr_t>(ctx_addr));
+            std::memset(ctx, 0, 0x1A0u);
+            ctx[0] = 0x00200007u;
+            ctx[1] = start_routine | 1u;
+            ctx[2] = start_param;
+            ctx[14] = stack_top;
+            ctx[16] = rtl_start | 1u;
+            ctx[17] = 0x30u;
+            st.r[0] = ctx_addr;
+            st.r[1] = ntdll_base;
+            st.r[2] = 0;
+            st.r[13] = ctx_addr;
+            st.r[15] = ldr_init | 1u;
+        } else {
+            st.r[0] = start_param;
+            st.r[13] = stack_top;
+            st.r[15] = start_routine | 1u;
+        }
+        run_arm32_loop(st, 0);
+        {
+            std::lock_guard lk(wait_mutex());
+            th->exit_status = st.exit_status;
+            th->exited = true;
+            wake_object(*th);
+        }
+    }).detach();
+
+    return st::SUCCESS;
+}
 
 int run_selftest() {
     set_active(true);
@@ -487,11 +604,15 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
     const u32 build = info.build ? info.build : kDefaultBuild;
     setup_wp81_kusd(build);
 
+    u32 ntdll_base = 0;
+    u64 ldr_init_thunk = 0;
+    u64 rtl_user_thread_start = 0;
     if (!info.ntdll_path.empty()) {
-        u32 ntdll_base = 0;
         ImageInfo ntdll_img{};
         if (nt_success(map_pe32_armnt(info.ntdll_path, ntdll_base, ntdll_img))) {
             bind_syscalls_arm32(ntdll_base, "ntdll.dll");
+            ldr_init_thunk = pe_export(ntdll_base, "LdrInitializeThunk");
+            rtl_user_thread_start = pe_export(ntdll_base, "RtlUserThreadStart");
         }
     }
 
@@ -503,15 +624,16 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
         return 1;
     }
 
-    std::u16string img_w = widen(pe_path);
-    std::u16string cmd_w = img_w;
+    const std::u16string dos_img = host_to_dos(pe_path);
+    const std::u16string nt_img = dos_img.empty() ? widen(pe_path) : dos_to_nt(dos_img);
+    std::u16string cmd_w = dos_img.empty() ? widen(pe_path) : dos_img;
     for (const auto& a : args) {
         cmd_w += u" ";
         cmd_w += widen(a);
     }
 
     u32 peb32 = 0, teb32 = 0, stack_top = 0;
-    s = setup_peb_teb_32(exe_base, exe_img, build, img_w, cmd_w, peb32, teb32, stack_top, root_dir);
+    s = setup_peb_teb_32(exe_base, exe_img, build, nt_img, cmd_w, peb32, teb32, stack_top, root_dir);
     if (!nt_success(s)) {
         PN_INFO("[wp81] failed to initialize PEB32/TEB32: 0x%08x", s);
         return 1;
@@ -519,19 +641,41 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
     process().peb = peb32;
     process().peb32 = peb32;
     process().image_base = exe_base;
+    process().image_path = nt_img;
+    process().command_line = cmd_w;
     if (t_self) t_self->teb = teb32;
+    set_runtime_entry_info(ntdll_base, static_cast<u32>(ldr_init_thunk), static_cast<u32>(rtl_user_thread_start), peb32);
     ke::start();
 
     Arm32State st{};
-    st.r[0] = peb32;
-    st.r[13] = stack_top;
-    st.r[15] = (exe_base + exe_img.entry_rva) | 1u;
     st.tpidrurw = teb32;
     st.peb32 = peb32;
     st.teb32 = teb32;
+    if (ldr_init_thunk && rtl_user_thread_start) {
+        const u32 ctx_addr = (stack_top - 0x200u) & ~7u;
+        auto* ctx = reinterpret_cast<u32*>(static_cast<uintptr_t>(ctx_addr));
+        std::memset(ctx, 0, 0x1A0u);
+        ctx[0] = 0x00200007u;
+        ctx[1] = (exe_base + exe_img.entry_rva) | 1u;
+        ctx[2] = peb32;
+        ctx[14] = stack_top;
+        ctx[16] = static_cast<u32>(rtl_user_thread_start) | 1u;
+        ctx[17] = 0x30u;
+        st.r[0] = ctx_addr;
+        st.r[1] = ntdll_base;
+        st.r[2] = 0;
+        st.r[13] = ctx_addr;
+        st.r[15] = static_cast<u32>(ldr_init_thunk) | 1u;
+    } else {
+        st.r[0] = peb32;
+        st.r[13] = stack_top;
+        st.r[15] = (exe_base + exe_img.entry_rva) | 1u;
+    }
 
-    PN_INFO("[wp81] probing %s entry=0x%08x (NT %u.%u.%u)", pe_path.c_str(), st.r[15], kNtMajorWp81, kNtMinorWp81, build);
-    const int rc = run_arm32_loop(st, 5000);
+    PN_INFO("[wp81] probing %s entry=0x%08x via LDR=0x%08x (NT %u.%u.%u)",
+            pe_path.c_str(), exe_base + exe_img.entry_rva, static_cast<u32>(ldr_init_thunk),
+            kNtMajorWp81, kNtMinorWp81, build);
+    const int rc = run_arm32_loop(st, 50000);
     dump_syscall32_summary();
     return rc;
 }
@@ -625,6 +769,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
     process().image_path = u"\\??\\C:\\Windows\\System32\\smss.exe";
     process().command_line = u"smss.exe";
     if (t_self) t_self->teb = teb32;
+    set_runtime_entry_info(ntdll_base, static_cast<u32>(ldr_init_thunk), static_cast<u32>(rtl_user_thread_start), peb32);
     ke::start();
 
     Arm32State st{};
