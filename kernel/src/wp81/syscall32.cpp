@@ -1180,6 +1180,12 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &si, sizeof(si));
             return st::SUCCESS;
         }
+        if (cls == 2) {  // SectionRelocationInformation (4-byte i32 relocation delta)
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 4);
+            if (len < 4 || !is_writable_mem32(buf, 4)) return st::INFO_LENGTH_MISMATCH;
+            write_u32(buf, 0);
+            return st::SUCCESS;
+        }
         return st::INVALID_INFO_CLASS;
     }
 
@@ -1814,6 +1820,27 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         return call_nt64(name, {
             expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), arg32(r, sp, 2), arg32(r, sp, 3), arg32(r, sp, 4),
         });
+    }
+    if (std::strcmp(name, "NtAlpcConnectPort") == 0 || std::strcmp(name, "NtAlpcConnectPortEx") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        const bool is_ex = std::strcmp(name, "NtAlpcConnectPortEx") == 0;
+        NTSTATUS s = call_nt64(name, {
+            reinterpret_cast<u64>(h64),
+            is_ex ? widen_oa(arg32(r, sp, 1)) : widen_ustr(arg32(r, sp, 1)),
+            widen_oa(arg32(r, sp, 2)),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+            arg32(r, sp, 5),
+            arg32(r, sp, 6),
+            arg32(r, sp, 7),
+            arg32(r, sp, 8),
+            arg32(r, sp, 9),
+            arg32(r, sp, 10),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
     }
     if (std::strcmp(name, "NtCreateProcessEx") == 0 || std::strcmp(name, "NtCreateProcess") == 0) {
         PN_INFO("[wp81-spawn] %s(parent=0x%x section=0x%x flags=0x%x)",

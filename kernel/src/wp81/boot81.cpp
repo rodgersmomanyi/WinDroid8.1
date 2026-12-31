@@ -677,7 +677,9 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
             kNtMajorWp81, kNtMinorWp81, build);
     const int rc = run_arm32_loop(st, 50000);
     dump_syscall32_summary();
-    return rc;
+    std::fflush(stdout);
+    std::fflush(stderr);
+    _exit(rc);
 }
 
 [[noreturn]] void boot_wp81(const std::string& root_dir, const BootSpec& /*spec*/, const std::string& session_socket) {

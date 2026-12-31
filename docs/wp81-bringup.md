@@ -41,7 +41,7 @@ wp81-ffu extract path/to/RM974_WP81.ffu ./drive_c --partition MainOS
 
 ## Lumia 930 Real-Image Status (Pixel 7 Pro Hardware)
 
-Tested on **Google Pixel 7 Pro** (`cheetah`, Android 17 / API 37, 4096-byte pages) with commit `619b528` (`WinDroid8.1-619b528.apk`, `5,037,119` bytes, SHA-256 `B3DDD53DF1EB666F388790395CF15083846E48D9599AE530399298CC18B3754F`):
+Tested live on **Google Pixel 7 Pro** (`cheetah`, Android 17 / API 37, 4096-byte pages) through commit `9208b9a`:
 
 - **Image (stored outside git)**: Nokia Lumia 930 (`RM-1045`, `059W0H8`, WP8.1 Denim `02540.00019.15236.45005`)
   - Archive: `RM1045_059W0H8_02540.00019.15236.45005_078.zip` (`1,010,369,076` bytes, SHA-1 `38b26a385c2f4ee463297d259f216aa2b0df2bb5` verified)
@@ -49,27 +49,28 @@ Tested on **Google Pixel 7 Pro** (`cheetah`, Android 17 / API 37, 4096-byte page
   - On device: `/sdcard/Download/Lumia930_WP81.ffu` (ready to import via `MainActivity` → *Import local image file*)
 - **Extraction (`libwp81ffu.so`)**:
   - `inspect --json`: `"ntdll":{"machine":"0x01c4","os_major":6,"os_minor":3,"is_wp81":true}`
-  - `extract --partition MainOS`: **14,337 files** extracted cleanly in 38 s with **0** `$*` NTFS metadata files (`INDX` USA fixup bug fixed in `bd83870`; verified `ProvisionDataCriticalSettings.cab`, `PROGRAMS/APPCORNER`, `PROGRAMS/INTERNETEXPLORER`, and `Windows/system32/InnerCircleRes.dll`).
-- **Kernel self-test & real boot milestones (`libpocketnt.so`)**:
-  - `--wp81-selftest`: **PASS** (`exit=0`, `arch=ARMNT-Thumb2`, `nt_version=6.3.14219`, `teb32=0x00011000`, `syscalls=3`, `faults=0`).
-  - `--root /data/local/tmp/wp81_mainos -v --wp81-boot` (zero manual symlinks):
-    - `SYSTEM` hive loaded (`[registry] this process looks after the index`)
-    - Timezone matched (`[time] Europe/Helsinki is "FLE Standard Time"`)
-    - `NTDLL.DLL` mapped at preferred base `0x6A200000` (`delta=+0`, `size=0x14b000`)
-    - **433 ARM32 Thumb-2 syscall stubs scanned** (**307 mapped to PocketNT handlers**)
-    - `SMSS.EXE` mapped at `0x00010000` (`entry=0x000185e1`, `size=0x1b000`)
-    - `ApiSetMap` (`65,536` bytes) mapped at `0x00140000`
-    - Entered real `ntdll!LdrInitializeThunk` (`0x6A2397E9`, `RtlUserThreadStart=0x6A256411`)
-- **Current blocker**:
-  - Immediately after entering `ntdll!LdrInitializeThunk` — **before any NT syscall is dispatched** (`last_ssn=0xffffffff`) — a host-side NULL dereference occurs:
-    ```text
-    [wp81-CRASH] sig=11 si_addr=0x0 host_pc=0x7b85add00c host_lr=0x642b88 host_sp=0x7fe12a7870 guest_pc=0x6a2397e8 last_ssn=0xffffffff (none)
-    ```
-  - Verified `NTDLL.DLL` bytes at `0x397E8` are valid Thumb-2 (`push.w {r3,r4,r11,lr}; add.w r11,sp,#8; mov r4,r0; bl LdrpInitialize; ...`).
-- **Next steps**:
-  1. Symbolize `host_pc`/`host_lr` (and log `/proc/self/maps` + `dladdr` in `wp81_crash_handler`, or inspect `engine32.cpp`'s Dynarmic A32 config vs `wow/engine.cpp`'s `fastmem_pointer = 0` / `inline_windows_cp15 = true` / `SetTpidrurw`).
-  2. Get past `LdrInitializeThunk` into the first `SMSS.EXE` syscalls (`[wp81-sys]` / `[wp81-missing]`).
-  3. Iteratively implement missing NT 6.3 syscalls and process spawning (`csrss.exe` → `wininit.exe` → `services.exe` → `lsass.exe` → `Compositor.exe` / Start Screen).
+  - `extract --partition MainOS`: **14,337 files** extracted cleanly in 38 s with **0** `$*` NTFS metadata files (`INDX` USA fixup bug fixed in `bd83870`).
+- **Real Lumia 930 WP8.1 (`NT 6.3.9651`) System Binaries Verified on Hardware**:
+  1. **`--wp81-selftest`**: **PASS** (`exit=0`, `arch=ARMNT-Thumb2`, `nt_version=6.3.14219`, `syscalls=3`, `faults=0`).
+  2. **`SMSS.EXE` (`--wp81-boot`)**: **100% `LdrInitializeThunk` + 100% `SmpInit` complete (`304` syscalls, `53` distinct NT 6.3 services, `0` missing, `0` faults!)**:
+     - Loaded `NTDLL.DLL` (`0x6A200000`, 433 Thumb-2 syscall stubs scanned, 307 mapped) + `ApiSetMap` (64 KB) + real Lumia 930 `SYSTEM` registry hive.
+     - Completed `LdrInitializeThunk` → `NtContinue` → `RtlUserThreadStart` → `SMSS.EXE` (`0x000185E1`).
+     - Created both threadpools (IOCP + timers + wait completion packets), created **`\SmApiPort`** and bound it via `NtAlpcSetInformation(class=2)`.
+     - Enumerated 58 real `SYSTEM` registry values, created 9 DOS Device symbolic links + `\Device\NamedPipe\ProtectedPrefix` + `\Device\Mailslot\ProtectedPrefix`, ran `NtInitializeRegistry`, invoked `NtCreateUserProcess` for `BootPrep.exe`, and mapped all **9 Windows Phone 8.1 KnownDLLs** (`kernelbase.dll`, `combase.dll`, `rpcrt4.dll`, `sechost.dll`, `coml2.dll`, `msvcrt.dll`, `kernel32legacy.dll`, `ntdll.dll`, `mincoredload.dll`) before entering its live idle loop.
+  3. **`BootPrep.exe` (`--wp81-probe`)**: **358 syscalls, `0` missing, `0` faults** — ran end-to-end through `LdrInitializeThunk`, directory enumeration (`NtQueryDirectoryFile`), file create/write/flush/delete/FSCTL/IOCTL, registry key creation/updates, token privilege adjustments, and clean `NtTerminateProcess`.
+  4. **`CSRSS.EXE` (`--wp81-probe`)**: **86 syscalls, `0` faults** — dynamically loaded `CSRSRV.DLL`, created its object directories, `\ApiPort` (ALPC) and `\SbApiPort` (LPC), and spawned **2 concurrent ARM32 Dynarmic threads** (`tid=0x1004`, `tid=0x1008`) via `NtCreateThreadEx` before reaching `NtAlpcConnectPort` (added in Phase 18).
+  5. **`WININIT.EXE` (`--wp81-probe`)**: **48 syscalls, `0` missing, `0` faults** — dynamically loaded `kernelbase.dll` at `0x10000000` via `NtOpenFile` → `NtCreateSection` → `NtMapViewOfSection` and entered `kernelbase.dll!DllMain`.
+- **Key NT 6.3 / ARM32 Bring-Up Fixes Landed (Phases 5–18)**:
+  - `1244ab4`: Wired `Dynarmic::ExclusiveMonitor` in `engine32.cpp` (fixed `LDREX`/`STREX` `SIGSEGV`).
+  - `842fc15`–`95b96a6`: Added 32-bit `ProcessCookie` (`0x24`), `SystemNumaProcessorMap` (`0x37`), `SystemLogicalProcessorInformation` (`0x49`), `NtRaiseException`, 32-bit NLS loading, and complete `PEB32`/`TEB32`/`KUSD`.
+  - `d3078d2`–`7a8142e`: Fixed `ProcessParameters` contiguous string layout + independent region, mapped ARMNT PE32 via `MEM_IMAGE` + `Section`, and fixed NT 6.3 `MEMORY_REGION_INFORMATION.RegionType` to return raw `MEM_IMAGE` (`0x01000000`).
+  - `c35f983`–`ce0cba0`: Updated `OptionalHeader.ImageBase` after relocation (fixed `SMSS.EXE` double-relocation), added `NtApphelpCacheControl`, `NtCreateWaitCompletionPacket`, `NtQuerySystemInformationEx` (`0x6B`), and IOCP/timer thunks.
+  - `4007d5f`–`289e9e9`: Widened 32-bit absolute `SECURITY_DESCRIPTOR`s in `widen_oa`/`NtSetSecurityObject`, added `\Device\Mailslot` in `file.cpp`, enabled `IMAGE_FILE_MACHINE_ARMNT` `SEC_IMAGE` sections when `wp81::active()`, and added 32-bit `NtQuerySection`.
+  - `ad7d86f`–`9208b9a`: Added 32→64 `NtAlpcSetInformation`, multi-threaded Dynarmic A32 `NtCreateThreadEx` (per-thread `processor_id`), 32-bit `NtRemoveIoCompletion*`, and full `LdrInitializeThunk` support in `--wp81-probe`.
+- **Remaining Roadmap to Full Graphical WP8.1 Start Screen**:
+  1. Multi-process `NtCreateUserProcess` (forking/execing `libpocketnt.so --wp81-child` connected to PocketNT's `ke` host so `SMSS.EXE` spawns `CSRSS.EXE` and `WININIT.EXE` with live cross-process `\SmApiPort` ALPC).
+  2. `kernelbase.dll!DllMain` completion for Win32 processes (`WININIT.EXE` → `SERVICES.EXE` → `WINLOGON.EXE` → `SVCHOST.EXE`).
+  3. WP8.1 `DWMMOBILE.DLL` / `DWMCORE.DLL` / `PhoneShellUI.dll` / `Windows.UI.StartScreen.dll` surface composition onto WinDroid's `BootDisplay` / `Link.kt` framebuffer.
 
 ## Legal Note
 
