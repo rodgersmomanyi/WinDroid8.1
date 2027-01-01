@@ -416,9 +416,21 @@ void init_wp81_csr(u32 build, bool with_api_port_standin) {
         put16(base + 0x1Au, kNtMinorWp81);
         put16(base + 0x1Cu, static_cast<u16>(build ? build : kDefaultBuild));
         put16(base + 0x1Eu, 0u);
+        // NT 6.3 32-bit BASE_STATIC_SERVER_DATA.SysInfo (SYSTEM_BASIC_INFORMATION32 at +0x124..+0x14F),
+        // verified from Lumia 930 kernelbase.dll!GlobalMemoryStatusEx (+0x12C PageSize, +0x140/0x144 user VA range).
+        put32(base + 0x124u, 0u);              // Reserved
+        put32(base + 0x128u, 156250u);         // TimerResolution (15.625 ms)
+        put32(base + 0x12Cu, 4096u);           // PageSize
+        put32(base + 0x130u, 512u * 1024u);    // NumberOfPhysicalPages (2 GB)
+        put32(base + 0x134u, 1u);              // LowestPhysicalPageNumber
+        put32(base + 0x138u, 512u * 1024u);    // HighestPhysicalPageNumber
+        put32(base + 0x13Cu, 65536u);          // AllocationGranularity
+        put32(base + 0x140u, 0x00010000u);     // MinimumUserModeAddress
+        put32(base + 0x144u, 0x7FFEFFFFu);     // MaximumUserModeAddress
+        put32(base + 0x148u, 1u);              // ActiveProcessorsAffinityMask
+        put32(base + 0x14Cu, 1u);              // NumberOfProcessors
         // Empty INIFILE_MAPPING pointer table (32-bit).
         const u32 ini = alloc(0x20u, 16u);
-        put32(base + 0x130u, kCsrServerBase32 + ini);
         put32(base + 0x180u, kCsrServerBase32 + ini);
         // NT 6.3 32-bit BASE_STATIC_SERVER_DATA tail verified in Lumia 930 kernelbase.dll!BaseDllInitialize:
         // self-pointer at +0x930 is subtracted during client pointer relocation.
