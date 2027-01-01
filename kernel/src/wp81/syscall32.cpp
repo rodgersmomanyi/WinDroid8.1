@@ -1105,7 +1105,34 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             arg32(r, sp, 8),
         });
     }
-    if (std::strcmp(name, "NtQueryInformationFile") == 0 || std::strcmp(name, "NtSetInformationFile") == 0) {
+    if (std::strcmp(name, "NtSetInformationFile") == 0) {
+        const u32 cls = arg32(r, sp, 4);
+        const u32 buf = arg32(r, sp, 2);
+        const u32 len = arg32(r, sp, 3);
+        if (cls == 30 || cls == 61) {  // FileCompletionInformation / FileReplaceCompletionInformation
+            if (len < 8 || !is_valid_mem32(buf, 8)) return st::INFO_LENGTH_MISMATCH;
+            auto* info64 = scratch.alloc<u64>(2);
+            if (!info64) return st::NO_MEMORY;
+            const u32 port32 = read_u32(buf + 0);
+            info64[0] = port32 ? expand_handle(port32) : 0;
+            info64[1] = static_cast<u64>(read_u32(buf + 4));
+            return call_nt64(name, {
+                expand_handle(arg32(r, sp, 0)),
+                narrow_iosb(arg32(r, sp, 1)),
+                reinterpret_cast<u64>(info64),
+                16,
+                cls,
+            });
+        }
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            narrow_iosb(arg32(r, sp, 1)),
+            buf,
+            len,
+            cls,
+        });
+    }
+    if (std::strcmp(name, "NtQueryInformationFile") == 0) {
         return call_nt64(name, {
             expand_handle(arg32(r, sp, 0)),
             narrow_iosb(arg32(r, sp, 1)),
@@ -1228,7 +1255,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             if (obj && obj->type == ObjType::Section) {
                 auto* sec = static_cast<Section*>(obj.get());
                 if (sec->image) {
-                    std::string bname = sec->host_path;
+                    std::string bname = !sec->host_path.empty() ? sec->host_path : narrow(sec->nt_path);
                     const size_t sl = bname.find_last_of("/\\");
                     if (sl != std::string::npos) bname = bname.substr(sl + 1);
                     if (::strcasecmp(bname.c_str(), "user32.dll") == 0 ||
@@ -1444,7 +1471,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         return call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1)});
     }
     if (std::strcmp(name, "NtWaitForSingleObject") == 0) {
-        if (g_verbose >= 1 && st.syscalls <= 600) {
+        if (g_verbose >= 1 && st.syscalls <= 2500) {
             std::fprintf(stderr, "[wp81-wait #%llu] NtWaitForSingleObject(h=%08x alert=%u timeout=%08x)\n",
                          static_cast<unsigned long long>(st.syscalls), arg32(r, sp, 0), arg32(r, sp, 1), arg32(r, sp, 2));
             std::fflush(stderr);
@@ -1454,7 +1481,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     if (std::strcmp(name, "NtWaitForMultipleObjects") == 0) {
         const u32 count = arg32(r, sp, 0);
         const u32 arr32 = arg32(r, sp, 1);
-        if (g_verbose >= 1 && st.syscalls <= 600) {
+        if (g_verbose >= 1 && st.syscalls <= 2500) {
             std::fprintf(stderr, "[wp81-wait #%llu] NtWaitForMultipleObjects(count=%u arr=%08x type=%u timeout=%08x)\n",
                          static_cast<unsigned long long>(st.syscalls), count, arr32, arg32(r, sp, 2), arg32(r, sp, 4));
             std::fflush(stderr);
@@ -2031,6 +2058,10 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         const bool is_sec = std::strcmp(name, "NtSecureConnectPort") == 0;
         const u32 h_ptr = arg32(r, sp, 0);
         const std::u16string port_name = read_ustr32_str(arg32(r, sp, 1));
+        if (g_verbose >= 1) {
+            std::fprintf(stderr, "[wp81] %s name=\"%s\"\n", name, narrow(port_name).c_str());
+            std::fflush(stderr);
+        }
         const u32 max_msg_ptr = arg32(r, sp, is_sec ? 6 : 5);
         const u32 info_ptr = arg32(r, sp, is_sec ? 7 : 6);
         const u32 info_len_ptr = arg32(r, sp, is_sec ? 8 : 7);
@@ -2096,6 +2127,9 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             info_ptr,
             info_len_ptr,
         });
+        if (nt_success(s) && max_msg_ptr && is_writable_mem32(max_msg_ptr, 4) && read_u32(max_msg_ptr) == 0) {
+            write_u32(max_msg_ptr, 0x100u);
+        }
         if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
         return s;
     }
@@ -2251,6 +2285,19 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         if (!h64 || !len64) return st::NO_MEMORY;
         if (len_ptr32 && is_valid_mem32(len_ptr32, 4)) *len64 = read_u32(len_ptr32);
         const bool is_ex = std::strcmp(name, "NtAlpcConnectPortEx") == 0;
+        if (g_verbose >= 1 && st.syscalls <= 2500) {
+            std::u16string pname;
+            if (is_ex) {
+                const u32 oa32 = arg32(r, sp, 1);
+                if (oa32 && is_valid_mem32(oa32, sizeof(ObjectAttributes32))) {
+                    pname = read_ustr32_str(read_u32(oa32 + 8));
+                }
+            } else {
+                pname = read_ustr32_str(arg32(r, sp, 1));
+            }
+            std::fprintf(stderr, "[wp81] %s name=\"%s\"\n", name, narrow(pname).c_str());
+            std::fflush(stderr);
+        }
         const u32 flags = arg32(r, sp, 4) | kAlpcFrom32;
         NTSTATUS s = call_nt64(name, {
             reinterpret_cast<u64>(h64),
@@ -2721,11 +2768,24 @@ u32 dispatch_syscall32(u32 ssn, u32* r, u32 sp, Arm32State& st) {
     slot.hits.fetch_add(1, std::memory_order_relaxed);
     const char* name = slot.name ? slot.name : "unknown";
 
+    if ((ssn & 0xF000u) == 0x1000u) {
+        bool handled = false;
+        NTSTATUS s = dispatch_win32k32(ssn, name, r, sp, st, handled);
+        if (handled) {
+            if (g_verbose >= 1 && st.syscalls <= 2500) {
+                std::fprintf(stderr, "[wp81-sys #%llu] ssn=0x%04x %s(r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x\n",
+                             static_cast<unsigned long long>(st.syscalls), ssn, name, r[0], r[1], r[2], r[3], s);
+                std::fflush(stderr);
+            }
+            return s;
+        }
+    }
+
     if (slot.name) {
         bool handled = false;
         NTSTATUS s = handle_known_wp81(slot.name, r, sp, st, handled);
         if (handled) {
-            if (g_verbose >= 1 && st.syscalls <= 600) {
+            if (g_verbose >= 1 && st.syscalls <= 2500) {
                 std::fprintf(stderr, "[wp81-sys #%llu] ssn=0x%04x %s(r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x\n",
                              static_cast<unsigned long long>(st.syscalls), ssn, name, r[0], r[1], r[2], r[3], s);
                 std::fflush(stderr);

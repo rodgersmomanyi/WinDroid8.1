@@ -217,6 +217,10 @@ struct Arm32State {
 
 u32 dispatch_syscall32(u32 ssn, u32* r, u32 sp, Arm32State& st);
 
+// WP8.1 NT 6.3 32-bit win32k syscall handler (SSNs 0x1000..0x1FFF).
+// Sets handled = true when the SSN is implemented.
+NTSTATUS dispatch_win32k32(u32 ssn, const char* name, u32* r, u32 sp, Arm32State& st, bool& handled);
+
 u32 last_guest_pc();
 u32 last_ssn();
 void set_last_guest_pc(u32 pc);
