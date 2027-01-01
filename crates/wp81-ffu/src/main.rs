@@ -158,11 +158,37 @@ fn cmd_extract(path: &str, out_dir: &str, partition: &str) -> io::Result<()> {
     Ok(())
 }
 
+fn cmd_extract_file(path: &str, rel_path: &str, out_file: &str, partition: &str) -> io::Result<()> {
+    let file = File::open(path)?;
+    let mut disk = FfuDisk::open(file)?;
+    let parts = parse_gpt(&mut disk)?;
+    let part = parts
+        .iter()
+        .find(|p| p.name.eq_ignore_ascii_case(partition))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("partition '{}' not found", partition)))?;
+    let slice = SliceReader::new(&mut disk, part.byte_offset(), part.byte_size());
+    let mut vol = NtfsVolume::open(slice)?;
+    let norm = rel_path.replace('\\', "/");
+    let entry = vol
+        .find_path(norm.trim_start_matches('/'))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("file '{}' not found in {}", rel_path, partition)))?;
+    let bytes = vol.read_file_by_ref(entry.mft_ref)?;
+    if let Some(parent) = Path::new(out_file).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(out_file, &bytes)?;
+    println!("EXTRACTED {} ({} bytes) -> {}", rel_path, bytes.len(), out_file);
+    Ok(())
+}
+
 fn usage() {
-    eprintln!("usage: wp81-ffu <inspect|list|extract> <image.ffu> [args]");
+    eprintln!("usage: wp81-ffu <inspect|list|extract|extract-file> <image.ffu> [args]");
     eprintln!("  inspect <file.ffu> [--json]");
     eprintln!("  list <file.ffu> [partition=MainOS]");
     eprintln!("  extract <file.ffu> <out_dir> [--partition MainOS]");
+    eprintln!("  extract-file <file.ffu> <rel_path> <out_file> [--partition MainOS]");
 }
 
 fn main() {
@@ -196,6 +222,23 @@ fn main() {
                 }
             }
             cmd_extract(&args[2], &args[3], part)
+        }
+        "extract-file" => {
+            if args.len() < 5 {
+                usage();
+                process::exit(2);
+            }
+            let mut part = "MainOS";
+            let mut i = 5;
+            while i < args.len() {
+                if args[i] == "--partition" && i + 1 < args.len() {
+                    part = &args[i + 1];
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            cmd_extract_file(&args[2], &args[3], &args[4], part)
         }
         _ => {
             usage();

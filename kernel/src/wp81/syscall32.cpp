@@ -2214,9 +2214,27 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         return call_nt64(name, {port, cls, info32, len});
     }
     if (std::strcmp(name, "NtAlpcQueryInformation") == 0) {
-        return call_nt64(name, {
-            expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), arg32(r, sp, 2), arg32(r, sp, 3), arg32(r, sp, 4),
-        });
+        const u64 port = expand_handle(arg32(r, sp, 0));
+        const u32 cls = arg32(r, sp, 1);
+        const u32 info32 = arg32(r, sp, 2);
+        const u32 len = arg32(r, sp, 3);
+        const u32 ret32 = arg32(r, sp, 4);
+        if (cls == 0) {  // AlpcBasicInformation: 32-bit 0x0C bytes {Flags, SequenceNo, PortContext} vs 64-bit 0x10
+            if (ret32 && is_writable_mem32(ret32, 4)) write_u32(ret32, 0x0Cu);
+            if (len < 0x0Cu || !is_writable_mem32(info32, 0x0Cu)) return st::INFO_LENGTH_MISMATCH;
+            auto* tmp64 = scratch.alloc<u8>(0x10);
+            auto* ret64 = scratch.alloc<u32>(1);
+            if (!tmp64 || !ret64) return st::NO_MEMORY;
+            NTSTATUS s = call_nt64(name, {port, 0, reinterpret_cast<u64>(tmp64), 0x10, reinterpret_cast<u64>(ret64)});
+            if (nt_success(s)) {
+                std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(info32)), tmp64, 8);
+                u64 ctx64 = 0;
+                std::memcpy(&ctx64, tmp64 + 8, 8);
+                write_u32(info32 + 8, static_cast<u32>(ctx64));
+            }
+            return s;
+        }
+        return call_nt64(name, {port, cls, info32, len, ret32});
     }
     if (std::strcmp(name, "NtAlpcQueryInformationMessage") == 0) {
         u8* msg64 = widen_lpc_msg(arg32(r, sp, 1));
@@ -2515,6 +2533,61 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             arg32(r, sp, 4),
         });
     }
+    if (std::strcmp(name, "NtSetWnfProcessNotificationEvent") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0))});
+    }
+    if (std::strcmp(name, "NtDuplicateToken") == 0) {
+        const u32 h_ptr = arg32(r, sp, 5);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64("NtDuplicateToken", {
+            expand_handle(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            widen_oa(arg32(r, sp, 2)),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+            reinterpret_cast<u64>(h64),
+        });
+        if (nt_success(s) && h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtQuerySecurityAttributesToken") == 0) {
+        const u32 count = arg32(r, sp, 2);
+        const u32 buf = arg32(r, sp, 3);
+        const u32 len = arg32(r, sp, 4);
+        const u32 ret_ptr = arg32(r, sp, 5);
+        if (count > 0) return 0xC0000225u;  // STATUS_NOT_FOUND
+        if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 12u);
+        if (len < 12u || !is_writable_mem32(buf, 12u)) return st::BUFFER_TOO_SMALL;
+        const u16 ver = 1, res = 0;
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf + 0)), &ver, 2);
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf + 2)), &res, 2);
+        write_u32(buf + 4, 0u);
+        write_u32(buf + 8, 0u);
+        return st::SUCCESS;
+    }
+    if (std::strcmp(name, "NtQueryInformationJobObject") == 0) {
+        const u64 job_h = expand_handle(arg32(r, sp, 0));
+        const u32 cls = arg32(r, sp, 1);
+        const u32 buf = arg32(r, sp, 2);
+        const u32 len = arg32(r, sp, 3);
+        const u32 ret_ptr = arg32(r, sp, 4);
+        if (job_h == 0 && (!process().cell || !process().cell->job)) return st::ACCESS_DENIED;
+        if (cls == 2 || cls == 9) {  // BasicLimit (0x30/0x40) / ExtendedLimit (0x70/0x90)
+            const u32 sz64 = (cls == 2) ? 0x40u : 0x90u;
+            auto* tmp = scratch.alloc<u8>(sz64);
+            auto* r64 = scratch.alloc<u32>(1);
+            if (!tmp || !r64) return st::NO_MEMORY;
+            std::memset(tmp, 0, sz64);
+            NTSTATUS s = call_nt64(name, {job_h, cls, reinterpret_cast<u64>(tmp), sz64, reinterpret_cast<u64>(r64)});
+            if (nt_success(s) && buf && len && is_writable_mem32(buf, len)) {
+                std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), tmp, std::min<u32>(len, sz64));
+                if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, len);
+            }
+            return s;
+        }
+        return call_nt64(name, {job_h, cls, buf, len, ret_ptr});
+    }
     if (std::strcmp(name, "NtQueryWnfStateData") == 0 ||
         std::strcmp(name, "NtQueryWnfStateNameInformation") == 0 ||
         std::strcmp(name, "NtSubscribeWnfStateChange") == 0 ||
@@ -2582,8 +2655,9 @@ int bind_syscalls_arm32(u64 image_base, const char* image_name) {
     std::lock_guard<std::mutex> lk(g_table_mu);
     int total = 0;
     int bound = 0;
+    const bool is_ntdll = image_name && ::strcasecmp(image_name, "ntdll.dll") == 0;
     pe_exports(image_base, [&](const char* name, u64 va) {
-        if (!name || (name[0] != 'N' || name[1] != 't')) return;
+        if (!name || (is_ntdll && (name[0] != 'N' || name[1] != 't'))) return;
         u32 ssn = 0;
         if (!decode_thumb2_syscall_stub(va, ssn)) return;
         if (ssn >= 0x4000) return;
