@@ -1030,6 +1030,26 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             arg32(r, sp, 10),
         });
         if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        if (!nt_success(s) && g_verbose >= 1 && st.syscalls <= 2500) {
+            const u32 oa32 = arg32(r, sp, 2);
+            std::string fname = "(unnamed)";
+            if (oa32 && is_valid_mem32(oa32, sizeof(ObjectAttributes32))) {
+                const u32 us_addr = read_u32(oa32 + 8);
+                if (us_addr && is_valid_mem32(us_addr, sizeof(UnicodeString32))) {
+                    UnicodeString32 us{};
+                    std::memcpy(&us, reinterpret_cast<const void*>(static_cast<uintptr_t>(us_addr)), sizeof(us));
+                    if (us.Buffer && us.Length && !(us.Length & 1u) && is_valid_mem32(us.Buffer, us.Length)) {
+                        fname.clear();
+                        const auto* chars = reinterpret_cast<const u16*>(static_cast<uintptr_t>(us.Buffer));
+                        for (u32 i = 0; i < us.Length / 2 && i < 512; ++i) {
+                            fname.push_back(chars[i] >= 32 && chars[i] < 128 ? static_cast<char>(chars[i]) : '?');
+                        }
+                    }
+                }
+            }
+            std::fprintf(stderr, "[wp81] NtCreateFile failed name=\"%s\" status=0x%08x\n", fname.c_str(), s);
+            std::fflush(stderr);
+        }
         return s;
     }
     if (std::strcmp(name, "NtCreateNamedPipeFile") == 0) {
@@ -1439,6 +1459,54 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     if (std::strcmp(name, "NtDeleteKey") == 0) {
         return call_nt64(name, {expand_handle(arg32(r, sp, 0))});
     }
+    if (std::strcmp(name, "NtNotifyChangeKey") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            expand_handle(arg32(r, sp, 1)),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            narrow_iosb(arg32(r, sp, 4)),
+            arg32(r, sp, 5),
+            arg32(r, sp, 6),
+            arg32(r, sp, 7),
+            arg32(r, sp, 8),
+            arg32(r, sp, 9),
+        });
+    }
+    if (std::strcmp(name, "NtQueryMultipleValueKey") == 0) {
+        const u32 entries32 = arg32(r, sp, 1);
+        const u32 count = arg32(r, sp, 2);
+        if (count == 0 || count > 256 || !is_writable_mem32(entries32, count * 16u)) {
+            return st::INVALID_PARAMETER;
+        }
+        auto* entries64 = scratch.alloc<u8>(static_cast<size_t>(count) * 0x18u);
+        if (!entries64) return st::NO_MEMORY;
+        for (u32 i = 0; i < count; ++i) {
+            const u64 name64 = widen_ustr(read_u32(entries32 + i * 16u));
+            std::memcpy(entries64 + static_cast<size_t>(i) * 0x18u, &name64, 8);
+        }
+        NTSTATUS s = call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            reinterpret_cast<u64>(entries64),
+            count,
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+            arg32(r, sp, 5),
+        });
+        if (nt_success(s) || s == st::BUFFER_OVERFLOW) {
+            for (u32 i = 0; i < count; ++i) {
+                const u8* e64 = entries64 + static_cast<size_t>(i) * 0x18u;
+                u32 dlen = 0, doff = 0, dtype = 0;
+                std::memcpy(&dlen, e64 + 8, 4);
+                std::memcpy(&doff, e64 + 12, 4);
+                std::memcpy(&dtype, e64 + 16, 4);
+                write_u32(entries32 + i * 16u + 4u, dlen);
+                write_u32(entries32 + i * 16u + 8u, doff);
+                write_u32(entries32 + i * 16u + 12u, dtype);
+            }
+        }
+        return s;
+    }
 
     // -- Sync & Wait --
     if (std::strcmp(name, "NtCreateEvent") == 0) {
@@ -1715,6 +1783,20 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         return st::INVALID_INFO_CLASS;
     }
     if (std::strcmp(name, "NtSetInformationThread") == 0) {
+        const u32 cls = arg32(r, sp, 1);
+        const u32 in = arg32(r, sp, 2);
+        const u32 len = arg32(r, sp, 3);
+        if (cls == 5) {  // ThreadImpersonationToken
+            if (len != 4 || !is_valid_mem32(in, 4)) return st::INFO_LENGTH_MISMATCH;
+            auto* tok64 = scratch.alloc<u64>(1);
+            if (!tok64) return st::NO_MEMORY;
+            const u32 h32 = read_u32(in);
+            *tok64 = h32 ? expand_handle(h32) : 0;
+            return call_nt64(name, {expand_handle(arg32(r, sp, 0)), 5, reinterpret_cast<u64>(tok64), 8});
+        }
+        if (cls == 3 || cls == 0x16 || cls == 0x18 || cls == 0x19) {
+            return call_nt64(name, {expand_handle(arg32(r, sp, 0)), cls, in, len});
+        }
         return st::SUCCESS;
     }
     if (std::strcmp(name, "NtSetInformationProcess") == 0) {

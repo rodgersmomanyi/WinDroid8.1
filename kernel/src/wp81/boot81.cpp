@@ -693,6 +693,33 @@ NTSTATUS spawn_wp81_child(u32 paccess, u32 taccess, u32 pflags, u32 tflags,
                           u32 pp_addr, u32 ci_addr, u32 al_addr,
                           u32 p_out_addr, u32 t_out_addr) {
     if (!g_zygote_ready.load(std::memory_order_acquire)) {
+        std::u16string req_img;
+        if (al_addr && readable32(al_addr, 4)) {
+            u32 total = 0;
+            std::memcpy(&total, reinterpret_cast<const void*>(static_cast<uintptr_t>(al_addr)), 4);
+            if (total >= 4 && total <= 0x4000u && readable32(al_addr, total)) {
+                struct PsAttr32Tmp { u32 Attribute, Size, Value, ReturnLength; };
+                for (u32 off = 4; off + sizeof(PsAttr32Tmp) <= total; off += sizeof(PsAttr32Tmp)) {
+                    PsAttr32Tmp attr{};
+                    std::memcpy(&attr, reinterpret_cast<const void*>(static_cast<uintptr_t>(al_addr + off)), sizeof(attr));
+                    if ((attr.Attribute & 0xFFFFu) == 5 && attr.Value && attr.Size && !(attr.Size & 1u) && readable32(attr.Value, attr.Size)) {
+                        req_img.assign(reinterpret_cast<const char16_t*>(static_cast<uintptr_t>(attr.Value)), attr.Size / 2);
+                        break;
+                    }
+                }
+            }
+        }
+        while (!req_img.empty() && req_img.back() == 0) req_img.pop_back();
+        if (req_img.empty() && pp_addr && readable32(pp_addr, sizeof(RtlUserProcessParameters32))) {
+            u32 pp_flags = 0;
+            std::memcpy(&pp_flags, reinterpret_cast<const void*>(static_cast<uintptr_t>(pp_addr + offsetof(RtlUserProcessParameters32, Flags))), 4);
+            req_img = read_ustr32(pp_addr, offsetof(RtlUserProcessParameters32, ImagePathName), (pp_flags & 1u) != 0);
+        }
+        PN_INFO("[wp81-spawn] (no zygote) requested child: %s", req_img.empty() ? "(unknown)" : narrow(req_img).c_str());
+        if (g_verbose >= 1) {
+            std::fprintf(stderr, "[wp81-spawn] (no zygote) requested child: %s\n", req_img.empty() ? "(unknown)" : narrow(req_img).c_str());
+            std::fflush(stderr);
+        }
         return st::NOT_IMPLEMENTED;
     }
     if (!pp_addr || !readable32(pp_addr, sizeof(RtlUserProcessParameters32))) {

@@ -55,6 +55,7 @@ struct Win32k32State {
     u32 ahe_list32 = 0;
     u32 disp_info32 = 0;
     u32 dpi_awareness = 0;
+    u32 compositor_port = 0;
 };
 
 Win32k32State& state() {
@@ -195,12 +196,54 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 /*sp*/, Ar
     Win32k32State& s = state();
 
     switch (ssn) {
+        case 0x1005u: {  // NtGdiDeleteObjectApp(HGDIOBJ) -> BOOL
+            handled = true;
+            std::lock_guard<std::mutex> lk(s.mu);
+            if (s.gdi_table) {
+                const u32 idx = r[0] & 0xFFFFu;
+                if (idx > 0 && idx < kGdiMaxHandles) {
+                    const u32 entry = s.gdi_table + idx * kGdiEntrySize;
+                    std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(entry)), 0, kGdiEntrySize);
+                }
+            }
+            return 1u;
+        }
         case 0x1011u: {  // NtGdiOpenDCW (returns HDC)
             handled = true;
             std::lock_guard<std::mutex> lk(s.mu);
             const u32 hdc = alloc_gdi_dc_locked(s, st);
             PN_INFO("[wp81-w32k] NtGdiOpenDCW -> hdc=0x%08x", hdc);
             return hdc;
+        }
+        case 0x10a9u: {  // D3DKMTSetProcessSchedulingPriorityClass(hProc, prio) -> NTSTATUS
+            handled = true;
+            PN_INFO("[wp81-w32k] D3DKMTSetProcessSchedulingPriorityClass(proc=0x%08x prio=%u) -> 0", r[0], r[1]);
+            return st::SUCCESS;
+        }
+        case 0x10beu: {  // NtGdiGetDeviceCaps(hdc, index) -> int
+            handled = true;
+            switch (r[1]) {
+                case 0:   return 0x4000u;                    // DRIVERVERSION
+                case 2:   return 1u;                         // TECHNOLOGY = DT_RASDISPLAY
+                case 4:   return 62u;                        // HORZSIZE (mm, 5" 1080p)
+                case 6:   return 110u;                       // VERTSIZE (mm)
+                case 8:   return static_cast<u32>(kScreenW); // HORZRES
+                case 10:  return static_cast<u32>(kScreenH); // VERTRES
+                case 12:  return 32u;                        // BITSPIXEL
+                case 14:  return 1u;                         // PLANES
+                case 24:  return 0xFFFFFFFFu;                // NUMCOLORS = -1
+                case 38:  return 0x7E99u;                    // RASTERCAPS
+                case 88:  return 96u;                        // LOGPIXELSX
+                case 90:  return 96u;                        // LOGPIXELSY
+                case 104: return 0u;                         // SIZEPALETTE
+                case 108: return 24u;                        // COLORRES
+                case 116: return 60u;                        // VREFRESH
+                case 117: return static_cast<u32>(kScreenH); // DESKTOPVERTRES
+                case 118: return static_cast<u32>(kScreenW); // DESKTOPHORZRES
+                case 119: return 1u;                         // BLTALIGNMENT
+                case 120: return 3u;                         // SHADEBLENDCAPS
+                default:  return 0u;
+            }
         }
         case 0x10c3u: {  // NtGdiInit() -> BOOL
             handled = true;
@@ -233,6 +276,18 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 /*sp*/, Ar
             }
             PN_INFO("[wp81-w32k] NtUserProcessConnect(out=0x%08x flag=0x%08x) -> 0", out_buf, flag_ptr);
             return st::SUCCESS;
+        }
+        case 0x10cau: {  // RegisterCompositorPort(HANDLE) -> NTSTATUS
+            handled = true;
+            std::lock_guard<std::mutex> lk(s.mu);
+            s.compositor_port = r[0];
+            PN_INFO("[wp81-w32k] RegisterCompositorPort(port=0x%08x) -> 0", r[0]);
+            return st::SUCCESS;
+        }
+        case 0x10cbu: {  // RegisterSessionProcess(...) -> BOOL
+            handled = true;
+            PN_INFO("[wp81-w32k] RegisterSessionProcess(r0=0x%08x r1=0x%08x) -> 1", r[0], r[1]);
+            return 1u;
         }
         case 0x10f1u: {  // SetProcessDpiAwarenessInternal kernel call -> BOOL
             handled = true;
