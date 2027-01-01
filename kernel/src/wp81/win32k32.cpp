@@ -252,6 +252,11 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 /*sp*/, Ar
             PN_INFO("[wp81-w32k] NtGdiInit -> %u (PEB32+0x94=0x%08x)", table ? 1u : 0u, table);
             return table ? 1u : 0u;
         }
+        case 0x10c8u: {  // RegisterSessionWorkerThread(...) -> BOOL
+            handled = true;
+            PN_INFO("[wp81-w32k] RegisterSessionWorkerThread(r0=0x%08x) -> 1", r[0]);
+            return 1u;
+        }
         case 0x10c9u: {  // NtUserProcessConnect(USERCONNECT32* out_0x120, u32* flag_ptr) -> NTSTATUS
             handled = true;
             const u32 out_buf = r[0];
@@ -288,6 +293,11 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 /*sp*/, Ar
             handled = true;
             PN_INFO("[wp81-w32k] RegisterSessionProcess(r0=0x%08x r1=0x%08x) -> 1", r[0], r[1]);
             return 1u;
+        }
+        case 0x10ceu: {  // SetNavigationServiceSid(PSID) -> NTSTATUS
+            handled = true;
+            PN_INFO("[wp81-w32k] SetNavigationServiceSid(sid=0x%08x) -> 0", r[0]);
+            return st::SUCCESS;
         }
         case 0x10f1u: {  // SetProcessDpiAwarenessInternal kernel call -> BOOL
             handled = true;

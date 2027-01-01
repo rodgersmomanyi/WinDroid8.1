@@ -709,8 +709,17 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), 0, 0x20);
             return st::SUCCESS;
         }
+        if (cls == 0x7B) {  // SystemBasicPerformanceInformation32 (4 x u32 = 16 bytes)
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 16u);
+            if (len < 16u || !is_writable_mem32(buf, 16u)) return st::INFO_LENGTH_MISMATCH;
+            write_u32(buf + 0, 262144u);  // AvailablePages (~1 GB)
+            write_u32(buf + 4, 65536u);   // CommittedPages (~256 MB)
+            write_u32(buf + 8, 524288u);  // CommitLimit (~2 GB)
+            write_u32(buf + 12, 65536u);  // PeakCommitment
+            return st::SUCCESS;
+        }
         if (t_self && (cls == 0x02 || cls == 0x03 || cls == 0x07 || cls == 0x08 || cls == 0x24 ||
-                       cls == 0x2C || cls == 0x5A || cls == 0x66 || cls == 0x69 || cls == 0x7B)) {
+                       cls == 0x2C || cls == 0x5A || cls == 0x66 || cls == 0x69)) {
             Handler fn = find_syscall_handler("NtQuerySystemInformation");
             if (fn) {
                 ucontext_t uc{};
@@ -2209,8 +2218,10 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             info_ptr,
             info_len_ptr,
         });
-        if (nt_success(s) && max_msg_ptr && is_writable_mem32(max_msg_ptr, 4) && read_u32(max_msg_ptr) == 0) {
-            write_u32(max_msg_ptr, 0x100u);
+        if (nt_success(s) && max_msg_ptr && is_writable_mem32(max_msg_ptr, 4)) {
+            if (upper == u"\\SERMCOMMANDPORT" || upper == u"\\POWERPORT" || read_u32(max_msg_ptr) == 0) {
+                write_u32(max_msg_ptr, 0x100u);
+            }
         }
         if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
         return s;
@@ -2590,6 +2601,13 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             arg32(r, sp, 3),
             arg32(r, sp, 4),
             arg32(r, sp, 5),
+        });
+    }
+    if (std::strcmp(name, "NtPrivilegeCheck") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            arg32(r, sp, 2),
         });
     }
     if (std::strcmp(name, "NtQuerySecurityObject") == 0) {
