@@ -33,6 +33,7 @@
 #include "../fs.hpp"
 #include "../ke.hpp"
 #include "../log.hpp"
+#include "../nt/accounts.hpp"
 #include "../nt/power.hpp"
 #include "../nt/protection.hpp"
 #include "../nt/token.hpp"
@@ -1294,6 +1295,7 @@ bool spawn_wp81_direct(const std::u16string& nt_img, const std::u16string& cmdli
     process().params32 = params32;
     process().image_base = exe_base;
     process().image_path = nt_img;
+    prepare_accounts(process().image_path);
     process().command_line = spec.cmdline.empty() ? spec.image : spec.cmdline;
     process().image = image_information(exe_img);
     process().image.TransferAddress = exe_base + exe_img.entry_rva;
@@ -1542,6 +1544,30 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
         ke::Guard g;
         return ke::find_name(name) != nullptr;
     };
+
+    bool have_db = false;
+    {
+        RegistryLock lk;
+        have_db = security_database_exists();
+    }
+    if (!have_db) {
+        PN_INFO("[wp81-boot] first-boot accounts init: running lsass.exe to build SECURITY/SAM");
+        push_line("WP8.1 FIRST-BOOT SETUP", "INITIALIZING SECURITY/SAM DATABASE");
+        int acct_pid = 0;
+        spawn_wp81_direct(u"\\??\\C:\\Windows\\System32\\lsass.exe", u"lsass.exe", &acct_pid);
+        if (acct_pid > 0) {
+            for (int t = 0; t < 100 && !fb.shutdown_requested() && !stop_requested(); ++t) {
+                if (!ke::present(acct_pid)) break;
+                ::usleep(250'000);
+            }
+        }
+        {
+            RegistryLock lk;
+            have_db = security_database_exists();
+        }
+        PN_INFO("[wp81-boot] accounts init finished (db_exists=%d)", have_db ? 1 : 0);
+    }
+    win32k::display().accounts = win32k::kAccountsReady;
 
     push_line("WP8.1 SESSION BOOT", "LAUNCHING WININIT.EXE");
     int wininit_pid = 0;

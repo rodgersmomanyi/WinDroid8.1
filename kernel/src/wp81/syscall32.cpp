@@ -1479,8 +1479,9 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         }
         return s;
     }
-    if (std::strcmp(name, "NtUnmapViewOfSection") == 0) {
-        return call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1)});
+    if (std::strcmp(name, "NtUnmapViewOfSection") == 0 ||
+        std::strcmp(name, "NtUnmapViewOfSectionEx") == 0) {
+        return call_nt64("NtUnmapViewOfSection", {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1)});
     }
     if (std::strcmp(name, "NtQuerySection") == 0) {
         const u64 h = expand_handle(arg32(r, sp, 0));
