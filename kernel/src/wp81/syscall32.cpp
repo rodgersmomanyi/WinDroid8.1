@@ -873,6 +873,14 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), 0, 16u);
             return st::SUCCESS;
         }
+        if (cls == 0x86) {  // SystemPolicyInformation: no dev/clip license installed
+            // combase.dll checks HRESULT_FROM_NT(0xC000A281..0xC000A283) and treats it as S_OK (*out = 0).
+            return static_cast<NTSTATUS>(0xC000A281u);
+        }
+        if (cls == 0x71) {  // SystemVhdBootInformation: not booted from a VHD
+            // psmsrv.dll explicitly checks status == 0xC00001A9 to return IsVhdBoot() == FALSE.
+            return static_cast<NTSTATUS>(0xC00001A9u);
+        }
         if (t_self && (cls == 0x02 || cls == 0x03 || cls == 0x07 || cls == 0x08 || cls == 0x09 ||
                        cls == 0x1C || cls == 0x24 || cls == 0x2C || cls == 0x53 || cls == 0x5A ||
                        cls == 0x66 || cls == 0x69 || cls == 0xB6)) {
@@ -3304,6 +3312,9 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             arg32(r, sp, 3),
             arg32(r, sp, 4),
         });
+    }
+    if (std::strcmp(name, "NtSetUuidSeed") == 0) {
+        return call_nt64(name, {arg32(r, sp, 0)});
     }
     if (std::strcmp(name, "NtDeleteValueKey") == 0) {
         return call_nt64(name, {expand_handle(arg32(r, sp, 0)), widen_ustr(arg32(r, sp, 1))});
