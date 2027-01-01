@@ -1102,6 +1102,18 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
                 std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), q, n);
                 return st::SUCCESS;
             }
+            case 0x03: {  // ProcessVmCounters / EX / EX2 (32-bit: 0x2C, 0x30, or 0x38 bytes)
+                const u32 n = (len >= 0x38u) ? 0x38u : (len >= 0x30u) ? 0x30u : 0x2Cu;
+                if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, n);
+                if (len < 0x2Cu || !buf || !is_writable_mem32(buf, n)) return st::INFO_LENGTH_MISMATCH;
+                const u32 v[14] = {
+                    0x04000000u, 0x04000000u, 100u, 0x01000000u, 0x01000000u,
+                    0u, 0u, 0u, 0u,
+                    0x00800000u, 0x00800000u, 0x00800000u, 0x00800000u, 0u,
+                };
+                std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), v, n);
+                return st::SUCCESS;
+            }
             case 0x07: return put_u32_info(0);          // ProcessDebugPort
             case 0x0C: return put_u32_info(0);          // ProcessDefaultHardErrorMode
             case 0x14: return put_u32_info(static_cast<u32>(handles().snapshot().size()));  // ProcessHandleCount
@@ -1898,7 +1910,10 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         if (cls == 0 || cls == 4) {  // ObjectBasicInformation (56 bytes), ObjectHandleFlagInformation (2 bytes)
             return call_nt64(name, {h, cls, buf, len, ret_ptr});
         }
-        auto obj = handles().get(h);
+        std::shared_ptr<Object> obj;
+        if (h == kCurrentProcess) obj = process_ref();
+        else if (h == kCurrentThread) obj = find_thread(t_self->tid);
+        else obj = handles().get(h);
         if (!obj) return st::INVALID_HANDLE;
         if (cls == 1) {  // ObjectNameInformation (UnicodeString32 + UTF-16)
             const std::u16string& oname = obj->name;
@@ -1915,6 +1930,23 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
                 std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(us.Buffer + oname.size() * 2)), &nul, 2);
             }
             std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &us, sizeof(us));
+            return st::SUCCESS;
+        }
+        if (cls == 2) {  // ObjectTypeInformation32 (UNICODE_STRING32 + 0x58 fixed fields + UTF-16 name)
+            const std::u16string tn = widen(type_name(obj->type));
+            constexpr u32 kExtra = 0x58u;
+            const u32 hdr = static_cast<u32>(sizeof(UnicodeString32)) + kExtra;
+            const u32 need = hdr + static_cast<u32>((tn.size() + 1) * 2);
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, need);
+            if (len < need || !buf || !is_writable_mem32(buf, need)) return st::INFO_LENGTH_MISMATCH;
+            std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), 0, need);
+            UnicodeString32 us{
+                static_cast<u16>(tn.size() * 2),
+                static_cast<u16>((tn.size() + 1) * 2),
+                buf + hdr,
+            };
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &us, sizeof(us));
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf + hdr)), tn.data(), tn.size() * 2);
             return st::SUCCESS;
         }
         return st::INVALID_INFO_CLASS;
