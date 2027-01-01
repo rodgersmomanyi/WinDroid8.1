@@ -510,10 +510,10 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
             PN_INFO("[wp81-w32k] NtDCompositionDestroyConnection(conn=0x%08x) -> 0", h_conn);
             return st::SUCCESS;
         }
-        case 0x102bu: {  // NtDCompositionGetConnectionBatch(HANDLE hConn, u32* pOut1, u32* ppBatch) -> NTSTATUS
+        case 0x102bu: {  // NtDCompositionGetConnectionBatch(HANDLE hConn, const u64* pFrameId, PVOID* ppBatchOut) -> NTSTATUS
             handled = true;
-            if (r[1] && is_writable32(r[1], 4)) write_u32(r[1], 0u);
-            if (r[2] && is_writable32(r[2], 4)) write_u32(r[2], 0u);
+            if (!is_writable32(r[2], 4u)) return st::ACCESS_VIOLATION;
+            write_u32(r[2], 0u);
             return st::SUCCESS;
         }
         case 0x1045u: {  // NtDCompositionSubmitDWMBatch(HANDLE hChannel, PVOID pBatch) -> NTSTATUS

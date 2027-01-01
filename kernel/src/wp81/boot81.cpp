@@ -353,13 +353,23 @@ private:
             send_frame_fd(cfd);
             notify_dirty();
             char rbuf[1024];
-            while (active_.load()) {
+            std::string line;
+            while (active_.load() && !shutdown_.load()) {
                 const ssize_t n = ::recv(cfd, rbuf, sizeof(rbuf), 0);
                 if (n <= 0) break;
                 for (ssize_t i = 0; i < n; ++i) {
-                    if (rbuf[i] == 'X') {
-                        shutdown_.store(true);
-                        break;
+                    if (rbuf[i] == '\n') {
+                        if (line == "X") {
+                            shutdown_.store(true);
+                            break;
+                        }
+                        if (!line.empty() && (line[0] == 'T' || line[0] == 'm' || line[0] == 'k') &&
+                            compositor_live_.load(std::memory_order_acquire)) {
+                            win32k::input_line(line);
+                        }
+                        line.clear();
+                    } else if (rbuf[i] != '\r') {
+                        line.push_back(rbuf[i]);
                     }
                 }
             }
