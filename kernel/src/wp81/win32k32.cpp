@@ -16,6 +16,7 @@
 #include <initializer_list>
 #include <memory>
 #include <mutex>
+#include <unordered_map>
 #include <vector>
 
 #include "../log.hpp"
@@ -75,7 +76,23 @@ struct Win32k32State {
     std::shared_ptr<Event> tm_event;
     u32 tm_section_handle = 0;
     std::deque<u32> dcomp_batches;
+    u32 dcomp_node_pool = 0;
+    u32 dcomp_node_next = 0;
+    u32 dcomp_next_chan_id = 1u;
+    std::unordered_map<u32, u32> dcomp_chan_ids;
 };
+
+u32 alloc_dcomp_node_locked(Win32k32State& s) {
+    if (!s.dcomp_node_pool) {
+        u32 base = 0;
+        if (!nt_success(alloc_guest32(base, 256u * 0x28u, PAGE_READWRITE))) return 0;
+        s.dcomp_node_pool = base;
+    }
+    const u32 slot = s.dcomp_node_next++ & 255u;
+    const u32 addr = s.dcomp_node_pool + slot * 0x28u;
+    std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(addr)), 0, 0x28u);
+    return addr;
+}
 
 Win32k32State& state() {
     static Win32k32State s;
@@ -486,8 +503,29 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
                 std::lock_guard<std::mutex> lk(s.mu);
                 h_chan = s.dcomp_next_synth++;
             }
+            u32 chan_id = 0;
+            u32 node = 0;
+            u32 h_ev = 0;
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                chan_id = s.dcomp_next_chan_id++;
+                s.dcomp_chan_ids[h_chan] = chan_id;
+                node = alloc_dcomp_node_locked(s);
+                if (node) {
+                    write_u32(node + 0x00u, 6u);       // OpenChannel
+                    write_u32(node + 0x08u, 0u);       // pNext
+                    write_u32(node + 0x10u, chan_id);  // ChannelId
+                    write_u32(node + 0x14u, 0u);       // PartitionId (0 = default CComposition)
+                    s.dcomp_batches.push_back(node);
+                }
+                h_ev = s.dcomp_event;
+            }
+            if (h_ev) {
+                call_win32k64("NtSetEvent", {static_cast<u64>(h_ev), 0ull});
+            }
             write_u32(out_ptr, h_chan);
-            PN_INFO("[wp81-w32k] NtDCompositionCreateDwmChannel -> chan=0x%08x", h_chan);
+            PN_INFO("[wp81-w32k] NtDCompositionCreateDwmChannel -> chan=0x%08x (id=%u node=0x%08x)",
+                    h_chan, chan_id, node);
             return st::SUCCESS;
         }
         case 0x1025u: {  // NtDCompositionDestroyChannel(HANDLE hChannel) -> NTSTATUS
@@ -495,6 +533,24 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
             const u32 h_chan = r[0];
             if (t_self && h_chan) {
                 handles().close(h_chan);
+            }
+            u32 h_ev = 0;
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                auto it = s.dcomp_chan_ids.find(h_chan);
+                if (it != s.dcomp_chan_ids.end()) {
+                    const u32 chan_id = it->second;
+                    s.dcomp_chan_ids.erase(it);
+                    if (u32 node = alloc_dcomp_node_locked(s)) {
+                        write_u32(node + 0x00u, 5u);       // CloseChannel
+                        write_u32(node + 0x10u, chan_id);  // ChannelId
+                        s.dcomp_batches.push_back(node);
+                    }
+                    h_ev = s.dcomp_event;
+                }
+            }
+            if (h_ev) {
+                call_win32k64("NtSetEvent", {static_cast<u64>(h_ev), 0ull});
             }
             PN_INFO("[wp81-w32k] NtDCompositionDestroyChannel(chan=0x%08x) -> 0", h_chan);
             return st::SUCCESS;
@@ -515,28 +571,26 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
         case 0x102bu: {  // NtDCompositionGetConnectionBatch(HANDLE hConn, const u64* pFrameId, PVOID* ppBatchOut) -> NTSTATUS
             handled = true;
             if (!is_writable32(r[2], 4u)) return st::ACCESS_VIOLATION;
-            u32 batch = 0u;
+            u32 node = 0u;
             u32 h_ev = 0u;
             bool more = false;
             {
                 std::lock_guard<std::mutex> lk(s.mu);
                 if (!s.dcomp_batches.empty()) {
-                    batch = s.dcomp_batches.front();
+                    node = s.dcomp_batches.front();
                     s.dcomp_batches.pop_front();
                 }
                 more = !s.dcomp_batches.empty();
                 h_ev = s.dcomp_event;
             }
-            if (batch && is_writable32(batch + 8u, 4u)) {
-                write_u32(batch + 8u, 0u);  // clear m_pNext so dwmcore consumes this single batch cleanly
-            }
-            write_u32(r[2], batch);
-            if (batch) {
+            write_u32(r[2], node);
+            if (node) {
                 static std::atomic<u32> s_got{0};
                 const u32 n = s_got.fetch_add(1, std::memory_order_relaxed);
-                if (n < 10u) {
-                    PN_INFO("[wp81-w32k] NtDCompositionGetConnectionBatch(conn=0x%08x) #%u -> batch=0x%08x (more=%d)",
-                            r[0], n + 1u, batch, more ? 1 : 0);
+                if (n < 15u) {
+                    const u32 btype = is_readable32(node, 4u) ? read_u32(node) : 0u;
+                    PN_INFO("[wp81-w32k] NtDCompositionGetConnectionBatch(conn=0x%08x) #%u -> node=0x%08x type=%u (more=%d)",
+                            r[0], n + 1u, node, btype, more ? 1 : 0);
                 }
                 if (more && h_ev) {
                     call_win32k64("NtSetEvent", {static_cast<u64>(h_ev), 0ull});
@@ -546,11 +600,23 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
         }
         case 0x1045u: {  // NtDCompositionSubmitDWMBatch(HANDLE hChannel, PVOID pBatch) -> NTSTATUS
             handled = true;
+            const u32 h_chan = r[0];
             const u32 batch = r[1];
+            u32 chan_id = 1u;
+            u32 node = 0u;
             u32 h_ev = 0u;
             {
                 std::lock_guard<std::mutex> lk(s.mu);
-                if (batch) s.dcomp_batches.push_back(batch);
+                auto it = s.dcomp_chan_ids.find(h_chan);
+                if (it != s.dcomp_chan_ids.end()) chan_id = it->second;
+                node = alloc_dcomp_node_locked(s);
+                if (node) {
+                    write_u32(node + 0x00u, 7u);       // DwmBatch
+                    write_u32(node + 0x08u, 0u);       // pNext
+                    write_u32(node + 0x10u, chan_id);  // ChannelId
+                    write_u32(node + 0x18u, batch);    // pUserBatch (untouched)
+                    s.dcomp_batches.push_back(node);
+                }
                 h_ev = s.dcomp_event;
             }
             s.dcomp_batch_id.fetch_add(1, std::memory_order_relaxed);
@@ -560,8 +626,8 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
             static std::atomic<u32> s_batches{0};
             const u32 n = s_batches.fetch_add(1, std::memory_order_relaxed);
             if (n < 10u) {
-                PN_INFO("[wp81-w32k] NtDCompositionSubmitDWMBatch(chan=0x%08x batch=0x%08x ev=0x%08x) #%u -> 0",
-                        r[0], batch, h_ev, n + 1u);
+                PN_INFO("[wp81-w32k] NtDCompositionSubmitDWMBatch(chan=0x%08x id=%u batch=0x%08x node=0x%08x ev=0x%08x) #%u -> 0",
+                        h_chan, chan_id, batch, node, h_ev, n + 1u);
             }
             return st::SUCCESS;
         }

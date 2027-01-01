@@ -621,7 +621,8 @@ void set_runtime_entry_info(u32 ntdll_base, u32 ldr_init_thunk, u32 rtl_user_thr
     g_rt_peb32.store(peb32, std::memory_order_relaxed);
 }
 
-NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserve, u32 /*create_flags*/, u64* handle_out) {
+NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserve, u32 /*create_flags*/,
+                            u64* handle_out, u32* tid_out, u32* teb_out) {
     const u32 ntdll_base = g_rt_ntdll_base.load(std::memory_order_relaxed);
     const u32 ldr_init = g_rt_ldr_init.load(std::memory_order_relaxed);
     const u32 rtl_start = g_rt_rtl_start.load(std::memory_order_relaxed);
@@ -675,6 +676,8 @@ NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserv
     const u64 h = handles().insert(th, 0x1FFFFFu);
     register_thread(th);
     if (handle_out) *handle_out = h;
+    if (tid_out) *tid_out = tid32;
+    if (teb_out) *teb_out = teb_addr;
 
     PN_INFO("[wp81-thread] spawning tid=0x%x start=0x%08x param=0x%08x teb=0x%08x",
             tid32, start_routine, start_param, teb_addr);

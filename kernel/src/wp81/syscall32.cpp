@@ -1419,6 +1419,31 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
                 cls,
             });
         }
+        if (cls == 10 || cls == 11 || cls == 65) {  // FileRenameInformation(Ex) / FileLinkInformation
+            if (len < 12 || !is_valid_mem32(buf, 12)) return st::INFO_LENGTH_MISMATCH;
+            const u32 flags32 = read_u32(buf + 0);
+            const u32 root32 = read_u32(buf + 4);
+            const u32 nlen = read_u32(buf + 8);
+            if (nlen > len - 12 || !is_valid_mem32(buf + 12, nlen)) return st::INFO_LENGTH_MISMATCH;
+            const u32 len64 = 20u + nlen;
+            auto* info64 = scratch.alloc<u8>(len64);
+            if (!info64) return st::NO_MEMORY;
+            std::memset(info64, 0, 20u);
+            std::memcpy(info64 + 0, &flags32, 4);
+            const u64 root64 = root32 ? expand_handle(root32) : 0ull;
+            std::memcpy(info64 + 8, &root64, 8);
+            std::memcpy(info64 + 16, &nlen, 4);
+            if (nlen) {
+                std::memcpy(info64 + 20, reinterpret_cast<const void*>(static_cast<uintptr_t>(buf + 12)), nlen);
+            }
+            return call_nt64(name, {
+                expand_handle(arg32(r, sp, 0)),
+                narrow_iosb(arg32(r, sp, 1)),
+                reinterpret_cast<u64>(info64),
+                len64,
+                cls,
+            });
+        }
         return call_nt64(name, {
             expand_handle(arg32(r, sp, 0)),
             narrow_iosb(arg32(r, sp, 1)),
@@ -2664,9 +2689,33 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         const u32 param = arg32(r, sp, 5);
         const u32 flags = arg32(r, sp, 6);
         const u32 stack_res = arg32(r, sp, 9);
+        const u32 al32 = arg32(r, sp, 10);
         u64 h = 0;
-        NTSTATUS s = spawn_arm32_thread(start, param, stack_res, flags, &h);
-        if (nt_success(s) && h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(h));
+        u32 tid32 = 0, teb32 = 0;
+        NTSTATUS s = spawn_arm32_thread(start, param, stack_res, flags, &h, &tid32, &teb32);
+        if (nt_success(s)) {
+            if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(h));
+            if (al32 && is_valid_mem32(al32, 4)) {
+                const u32 total = read_u32(al32);
+                if (total >= 20 && total <= 0x1000 && is_valid_mem32(al32, total)) {
+                    const u32 pid32 = static_cast<u32>(process().pid ? process().pid : static_cast<u64>(getpid()) * 8u);
+                    for (u32 off = 4; off + 16 <= total; off += 16) {
+                        const u32 attr = read_u32(al32 + off + 0);
+                        const u32 sz = read_u32(al32 + off + 4);
+                        const u32 val = read_u32(al32 + off + 8);
+                        const u32 rlp = read_u32(al32 + off + 12);
+                        if (attr == 0x10003u && sz >= 8 && val && is_writable_mem32(val, 8)) {
+                            write_u32(val + 0, pid32);
+                            write_u32(val + 4, tid32);
+                            if (rlp && is_writable_mem32(rlp, 4)) write_u32(rlp, 8u);
+                        } else if (attr == 0x10004u && sz >= 4 && val && is_writable_mem32(val, 4)) {
+                            write_u32(val, teb32);
+                            if (rlp && is_writable_mem32(rlp, 4)) write_u32(rlp, 4u);
+                        }
+                    }
+                }
+            }
+        }
         return s;
     }
     // Shared 32<->64 LPC/ALPC helpers.

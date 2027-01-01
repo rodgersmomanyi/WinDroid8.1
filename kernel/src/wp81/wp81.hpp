@@ -264,7 +264,8 @@ NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
 
 void set_runtime_entry_info(u32 ntdll_base, u32 ldr_init_thunk, u32 rtl_user_thread_start, u32 peb32);
 int wp81_live_threads();
-NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserve, u32 create_flags, u64* handle_out);
+NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserve, u32 create_flags,
+                            u64* handle_out, u32* tid_out = nullptr, u32* teb_out = nullptr);
 NTSTATUS spawn_wp81_child(u32 paccess, u32 taccess, u32 pflags, u32 tflags,
                           u32 pp_addr, u32 ci_addr, u32 al_addr,
                           u32 p_out_addr, u32 t_out_addr);
