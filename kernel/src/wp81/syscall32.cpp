@@ -1643,12 +1643,29 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             expand_handle(arg32(r, sp, 1)),
             arg32(r, sp, 2),
             arg32(r, sp, 3),
-            narrow_iosb(arg32(r, sp, 4)),
+            static_cast<u64>(arg32(r, sp, 4)),
             arg32(r, sp, 5),
             arg32(r, sp, 6),
             arg32(r, sp, 7),
             arg32(r, sp, 8),
             arg32(r, sp, 9),
+        });
+    }
+    if (std::strcmp(name, "NtNotifyChangeMultipleKeys") == 0) {
+        const u32 count = arg32(r, sp, 1);
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            count,
+            count ? widen_oa(arg32(r, sp, 2)) : 0,
+            expand_handle(arg32(r, sp, 3)),
+            arg32(r, sp, 4),
+            arg32(r, sp, 5),
+            static_cast<u64>(arg32(r, sp, 6)),
+            arg32(r, sp, 7),
+            arg32(r, sp, 8),
+            arg32(r, sp, 9),
+            arg32(r, sp, 10),
+            arg32(r, sp, 11),
         });
     }
     if (std::strcmp(name, "NtQueryMultipleValueKey") == 0) {

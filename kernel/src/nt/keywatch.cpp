@@ -104,10 +104,11 @@ bool take(const std::shared_ptr<KeyRequest>& r) {
 
 void put_status(u64 iosb, NTSTATUS s) {
     // The program may have freed it by now: this may be a thread that has nothing to do with it.
-    const bool is32 = wow::active() || wp81::active();  // wow64.dll/wp81 passes on what the 32-bit program gave it
-    if (!AddressSpace::get().writable(iosb, is32 ? 8 : 16)) return;
-    if (is32) *gp<u64>(iosb) = s;
-    else put_iosb(iosb, s, 0);
+    const u64 addr = block_address(iosb);
+    const bool is32 = (iosb & kNarrowBlock) || wow::active() || wp81::active();
+    if (!AddressSpace::get().writable(addr, is32 ? 8 : 16)) return;
+    if (is32) *gp<u64>(addr) = s;
+    else put_iosb(addr, s, 0);
 }
 
 void answer(KeyRequest& r, NTSTATUS s) {  // neither watch_mutex() nor wait_mutex() held
@@ -165,9 +166,10 @@ KeyWatch::~KeyWatch() {
 
 NTSTATUS check_key_request(Call& c, int first) {
     const u32 filter = c.arg32(first + 4);
+    const u64 iosb = c.arg(first + 3);
     if (filter & OUTLIVES_THREAD) {
         if (!c.flag(first + 8) || c.arg(first + 1) || !c.arg(first)) return st::INVALID_PARAMETER;
-    } else if (!AddressSpace::get().writable(c.arg(first + 3), (wow::active() || wp81::active()) ? 8 : 16)) {
+    } else if (!AddressSpace::get().writable(block_address(iosb), ((iosb & kNarrowBlock) || wow::active() || wp81::active()) ? 8 : 16)) {
         return st::ACCESS_VIOLATION;
     }
     return filter & ~(OUTLIVES_THREAD | 15) ? st::INVALID_PARAMETER : st::SUCCESS;
@@ -178,7 +180,7 @@ std::shared_ptr<KeyRequest> new_key_request(Call& c, int first, NTSTATUS& s) {
     s = st::SUCCESS;
     r->waits = !c.flag(first + 8);
     r->outlives = c.arg32(first + 4) & OUTLIVES_THREAD;
-    r->iosb = c.arg(first + 3);
+    r->iosb = block_address(c.arg(first + 3));
     if (!r->waits) {
         if (c.arg(first) && !(r->event = ref_as<Event>(c.arg(first), ObjType::Event, s))) return nullptr;
         r->apc = c.arg(first + 1);
