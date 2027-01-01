@@ -3248,6 +3248,184 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         if (nt_success(s) && h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
         return s;
     }
+    auto widen_ptr_u64 = [&](u32 p32) -> u64 {
+        if (!p32 || !is_valid_mem32(p32, 4)) return 0;
+        u64* p64 = scratch.alloc<u64>(1);
+        if (!p64) return 0;
+        *p64 = static_cast<u64>(read_u32(p32));
+        return reinterpret_cast<u64>(p64);
+    };
+    auto widen_sid_and_attrs = [&](u32 arr32, u32 count) -> u64 {
+        if (!arr32 || count == 0 || count > 256 || !is_valid_mem32(arr32, count * 8u)) return 0;
+        u64* out = scratch.alloc<u64>(static_cast<size_t>(count) * 2u);
+        if (!out) return 0;
+        for (u32 i = 0; i < count; ++i) {
+            out[i * 2u] = read_u32(arr32 + i * 8u);
+            out[i * 2u + 1u] = read_u32(arr32 + i * 8u + 4u);
+        }
+        return reinterpret_cast<u64>(out);
+    };
+    auto widen_token_groups = [&](u32 tg32) -> u64 {
+        if (!tg32 || !is_valid_mem32(tg32, 4)) return 0;
+        const u32 count = read_u32(tg32);
+        if (count > 256 || (count > 0 && !is_valid_mem32(tg32 + 4u, count * 8u))) return 0;
+        u64* out = scratch.alloc<u64>(1u + static_cast<size_t>(count) * 2u);
+        if (!out) return 0;
+        out[0] = count;
+        for (u32 i = 0; i < count; ++i) {
+            out[1u + i * 2u] = read_u32(tg32 + 4u + i * 8u);
+            out[1u + i * 2u + 1u] = read_u32(tg32 + 4u + i * 8u + 4u);
+        }
+        return reinterpret_cast<u64>(out);
+    };
+    if (std::strcmp(name, "NtSetInformationToken") == 0) {
+        const u64 h = expand_handle(arg32(r, sp, 0));
+        const u32 cls = arg32(r, sp, 1);
+        const u32 in32 = arg32(r, sp, 2);
+        const u32 len = arg32(r, sp, 3);
+        if (cls == 4 || cls == 5 || cls == 6) {  // TokenOwner, TokenPrimaryGroup, TokenDefaultDacl
+            if (len < 4 || !is_valid_mem32(in32, 4)) return st::INFO_LENGTH_MISMATCH;
+            u64* p64 = scratch.alloc<u64>(1);
+            if (!p64) return st::NO_MEMORY;
+            *p64 = read_u32(in32);
+            return call_nt64(name, {h, cls, reinterpret_cast<u64>(p64), 8});
+        }
+        if (cls == 25) {  // TokenIntegrityLevel
+            if (len < 8 || !is_valid_mem32(in32, 8)) return st::INFO_LENGTH_MISMATCH;
+            const u64 sa64 = widen_sid_and_attrs(in32, 1);
+            if (!sa64) return st::NO_MEMORY;
+            return call_nt64(name, {h, cls, sa64, 16});
+        }
+        return call_nt64(name, {h, cls, static_cast<u64>(in32), len});
+    }
+    if (std::strcmp(name, "NtCreateToken") == 0 || std::strcmp(name, "NtCreateTokenEx") == 0) {
+        const bool is_ex = std::strcmp(name, "NtCreateTokenEx") == 0;
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        const u32 user32 = arg32(r, sp, 6);
+        const u64 user64 = user32 ? widen_sid_and_attrs(user32, 1) : 0;
+        const u32 groups32 = arg32(r, sp, 7);
+        const u64 groups64 = groups32 ? widen_token_groups(groups32) : 0;
+        const u32 rest = is_ex ? 13u : 9u;
+        const u64 owner64 = widen_ptr_u64(arg32(r, sp, rest));
+        const u64 pgrp64 = widen_ptr_u64(arg32(r, sp, rest + 1u));
+        const u64 dacl64 = widen_ptr_u64(arg32(r, sp, rest + 2u));
+        const u64 src64 = static_cast<u64>(arg32(r, sp, rest + 3u));
+        NTSTATUS s;
+        if (is_ex) {
+            s = call_nt64(name, {
+                reinterpret_cast<u64>(h64),
+                arg32(r, sp, 1),
+                widen_oa(arg32(r, sp, 2)),
+                arg32(r, sp, 3),
+                arg32(r, sp, 4),
+                arg32(r, sp, 5),
+                user64,
+                groups64,
+                arg32(r, sp, 8),
+                arg32(r, sp, 9),
+                arg32(r, sp, 10),
+                arg32(r, sp, 11),
+                arg32(r, sp, 12),
+                owner64,
+                pgrp64,
+                dacl64,
+                src64,
+            });
+        } else {
+            s = call_nt64(name, {
+                reinterpret_cast<u64>(h64),
+                arg32(r, sp, 1),
+                widen_oa(arg32(r, sp, 2)),
+                arg32(r, sp, 3),
+                arg32(r, sp, 4),
+                arg32(r, sp, 5),
+                user64,
+                groups64,
+                arg32(r, sp, 8),
+                owner64,
+                pgrp64,
+                dacl64,
+                src64,
+            });
+        }
+        if (nt_success(s) && h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtCreateLowBoxToken") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        const u32 cap_count = arg32(r, sp, 5);
+        const u64 caps64 = cap_count ? widen_sid_and_attrs(arg32(r, sp, 6), cap_count) : 0;
+        const u32 h_count = arg32(r, sp, 7);
+        const u32 h_arr32 = arg32(r, sp, 8);
+        u64* handles64 = nullptr;
+        if (h_count > 0) {
+            if (h_count > 256 || !is_valid_mem32(h_arr32, h_count * 4u)) return st::INVALID_PARAMETER;
+            handles64 = scratch.alloc<u64>(h_count);
+            if (!handles64) return st::NO_MEMORY;
+            for (u32 i = 0; i < h_count; ++i) {
+                handles64[i] = expand_handle(read_u32(h_arr32 + i * 4u));
+            }
+        }
+        NTSTATUS s = call_nt64(name, {
+            reinterpret_cast<u64>(h64),
+            expand_handle(arg32(r, sp, 1)),
+            arg32(r, sp, 2),
+            widen_oa(arg32(r, sp, 3)),
+            arg32(r, sp, 4),
+            cap_count,
+            caps64,
+            h_count,
+            reinterpret_cast<u64>(handles64),
+        });
+        if (nt_success(s) && h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtFilterToken") == 0) {
+        const u32 h_ptr = arg32(r, sp, 5);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            widen_token_groups(arg32(r, sp, 2)),
+            arg32(r, sp, 3),
+            widen_token_groups(arg32(r, sp, 4)),
+            reinterpret_cast<u64>(h64),
+        });
+        if (nt_success(s) && h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtAdjustGroupsToken") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            arg32(r, sp, 1) ? 0ull : widen_token_groups(arg32(r, sp, 2)),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+            arg32(r, sp, 5),
+        });
+    }
+    if (std::strcmp(name, "NtImpersonateAnonymousToken") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0))});
+    }
+    if (std::strcmp(name, "NtImpersonateThread") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            expand_handle(arg32(r, sp, 1)),
+            arg32(r, sp, 2),
+        });
+    }
+    if (std::strcmp(name, "NtCompareTokens") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            expand_handle(arg32(r, sp, 1)),
+            arg32(r, sp, 2),
+        });
+    }
     if (std::strcmp(name, "NtQuerySecurityAttributesToken") == 0) {
         const u32 count = arg32(r, sp, 2);
         const u32 buf = arg32(r, sp, 3);
