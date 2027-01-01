@@ -288,10 +288,9 @@ class KernelConsoleActivity : Activity() {
                 runCatching { writer?.write(msg); writer?.newLine(); writer?.flush() }
                 appendLog(msg)
                 -1
-            } finally {
-                done.set(true)
-                runCatching { writer?.flush(); writer?.close() }
             }
+            done.set(true)
+            runCatching { writer?.flush(); writer?.close() }
             runCatching {
                 logFile?.appendText("[probe-done] exit=$code\n")
             }
