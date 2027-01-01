@@ -13,6 +13,7 @@
 #include <mutex>
 
 #include "../log.hpp"
+#include "../object.hpp"
 #include "../thread.hpp"
 #include "../vm.hpp"
 
@@ -57,6 +58,9 @@ struct Win32k32State {
     u32 dpi_awareness = 0;
     u32 compositor_port = 0;
     u32 session_port = 0;
+    u32 dcomp_event = 0;
+    u32 dcomp_conn = 0;
+    u32 dcomp_next_synth = 0x00010000u;
 };
 
 Win32k32State& state() {
@@ -234,6 +238,44 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 /*sp*/, Ar
             write_u32(dm + 0xB0u, static_cast<u32>(kScreenH));  // dmPelsHeight
             write_u32(dm + 0xB4u, 0u);             // dmDisplayFlags
             write_u32(dm + 0xB8u, 60u);            // dmDisplayFrequency
+            return st::SUCCESS;
+        }
+        case 0x1021u: {  // NtDCompositionCreateConnection(HANDLE hEvent, PHANDLE phConnection) -> NTSTATUS
+            handled = true;
+            const u32 h_event = r[0];
+            const u32 out_ptr = r[1];
+            if (!is_writable32(out_ptr, 4)) {
+                return st::ACCESS_VIOLATION;
+            }
+            u32 h_conn = 0;
+            if (t_self) {
+                auto obj = std::make_shared<Generic>(ObjType::Composition);
+                obj->kind = "wp81_dcomp_conn";
+                h_conn = static_cast<u32>(handles().insert(std::move(obj), 0x1FFFFFu));
+            } else {
+                std::lock_guard<std::mutex> lk(s.mu);
+                h_conn = s.dcomp_next_synth++;
+            }
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                s.dcomp_event = h_event;
+                s.dcomp_conn = h_conn;
+            }
+            write_u32(out_ptr, h_conn);
+            PN_INFO("[wp81-w32k] NtDCompositionCreateConnection(event=0x%08x) -> conn=0x%08x", h_event, h_conn);
+            return st::SUCCESS;
+        }
+        case 0x1026u: {  // NtDCompositionDestroyConnection(HANDLE hConnection) -> NTSTATUS
+            handled = true;
+            const u32 h_conn = r[0];
+            if (t_self && h_conn) {
+                handles().close(h_conn);
+            }
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                if (s.dcomp_conn == h_conn) s.dcomp_conn = 0;
+            }
+            PN_INFO("[wp81-w32k] NtDCompositionDestroyConnection(conn=0x%08x) -> 0", h_conn);
             return st::SUCCESS;
         }
         case 0x10a9u: {  // D3DKMTSetProcessSchedulingPriorityClass(hProc, prio) -> NTSTATUS

@@ -512,11 +512,8 @@ NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserv
     teb->ClientId.UniqueThread = tid32;
     teb->ProcessEnvironmentBlock = peb32;
     teb->CurrentLocale = 0x0409u;
-    const u32 act_cache = teb_addr + 0x184 + 4;
-    put_u32(act_cache, act_cache);
-    put_u32(act_cache + 4, act_cache);
-    put_u32(teb_addr + 0x184 + 0x0C, 2u);
-    put_u32(teb_addr + 0x1A8, teb_addr + 0x184);
+    // Leave TEB32+0x1A8 (ActivationContextStackPointer) as 0 (matching ntoskrnl!PspCreateThread);
+    // ntdll!RtlFreeActivationContextStack calls RtlFreeHeap on any non-NULL pointer at thread exit.
     put_u32(teb_addr + 0x1D4, 0x4D8u);
     put_u32(teb_addr + 0x6B4, pid32);
     put_u32(teb_addr + 0x6B8, tid32);

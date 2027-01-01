@@ -211,7 +211,9 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     }
 
     if (std::strcmp(name, "NtAllocateVirtualMemory") == 0) {
+        const u32 h = arg32(r, sp, 0);
         const u32 base_ptr = arg32(r, sp, 1);
+        const u32 zero_bits = arg32(r, sp, 2);
         const u32 size_ptr = arg32(r, sp, 3);
         const u32 alloc_type = arg32(r, sp, 4);
         const u32 prot = arg32(r, sp, 5);
@@ -219,6 +221,27 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         u64 base = read_u32(base_ptr);
         u64 size = read_u32(size_ptr);
         if (size == 0) return st::INVALID_PARAMETER;
+        if (t_self && h != 0 && h != 0xFFFFFFFFu) {
+            if (Handler fn = find_syscall_handler(name)) {
+                ucontext_t uc{};
+                uc.uc_mcontext.regs[0] = (h >= 0xFFFFFFF0u) ? static_cast<u64>(static_cast<i64>(static_cast<i32>(h))) : static_cast<u64>(h);
+                uc.uc_mcontext.regs[1] = reinterpret_cast<u64>(&base);
+                uc.uc_mcontext.regs[2] = zero_bits ? static_cast<u64>(zero_bits) : 1ull;  // keep remote 32-bit allocation < 2GB
+                uc.uc_mcontext.regs[3] = reinterpret_cast<u64>(&size);
+                uc.uc_mcontext.regs[4] = alloc_type;
+                uc.uc_mcontext.regs[5] = prot;
+                Call c{&uc, t_self};
+                const NTSTATUS s = static_cast<NTSTATUS>(fn(c));
+                if (nt_success(s)) {
+                    write_u32(base_ptr, static_cast<u32>(base));
+                    write_u32(size_ptr, static_cast<u32>(size));
+                } else {
+                    PN_INFO("[wp81-vm] remote NtAllocateVirtualMemory(h=0x%08x base=0x%08x size=0x%x) -> 0x%08x",
+                            h, read_u32(base_ptr), read_u32(size_ptr), s);
+                }
+                return s;
+            }
+        }
         VmPlacement where{};
         where.highest = kWp81MaxUserAddress - 1;
         NTSTATUS s = AddressSpace::get().allocate(base, size, alloc_type, prot, where);
@@ -230,12 +253,29 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     }
 
     if (std::strcmp(name, "NtFreeVirtualMemory") == 0) {
+        const u32 h = arg32(r, sp, 0);
         const u32 base_ptr = arg32(r, sp, 1);
         const u32 size_ptr = arg32(r, sp, 2);
         const u32 free_type = arg32(r, sp, 3);
         if (!is_writable_mem32(base_ptr, 4) || !is_writable_mem32(size_ptr, 4)) return st::ACCESS_VIOLATION;
         u64 base = read_u32(base_ptr);
         u64 size = read_u32(size_ptr);
+        if (t_self && h != 0 && h != 0xFFFFFFFFu) {
+            if (Handler fn = find_syscall_handler(name)) {
+                ucontext_t uc{};
+                uc.uc_mcontext.regs[0] = (h >= 0xFFFFFFF0u) ? static_cast<u64>(static_cast<i64>(static_cast<i32>(h))) : static_cast<u64>(h);
+                uc.uc_mcontext.regs[1] = reinterpret_cast<u64>(&base);
+                uc.uc_mcontext.regs[2] = reinterpret_cast<u64>(&size);
+                uc.uc_mcontext.regs[3] = free_type;
+                Call c{&uc, t_self};
+                const NTSTATUS s = static_cast<NTSTATUS>(fn(c));
+                if (nt_success(s)) {
+                    write_u32(base_ptr, static_cast<u32>(base));
+                    write_u32(size_ptr, static_cast<u32>(size));
+                }
+                return s;
+            }
+        }
         NTSTATUS s = AddressSpace::get().free(base, size, free_type);
         if (nt_success(s)) {
             write_u32(base_ptr, static_cast<u32>(base));
@@ -245,6 +285,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     }
 
     if (std::strcmp(name, "NtProtectVirtualMemory") == 0) {
+        const u32 h = arg32(r, sp, 0);
         const u32 base_ptr = arg32(r, sp, 1);
         const u32 size_ptr = arg32(r, sp, 2);
         const u32 new_prot = arg32(r, sp, 3);
@@ -252,6 +293,25 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         if (!is_writable_mem32(base_ptr, 4) || !is_writable_mem32(size_ptr, 4)) return st::ACCESS_VIOLATION;
         u64 base = read_u32(base_ptr);
         u64 size = read_u32(size_ptr);
+        if (t_self && h != 0 && h != 0xFFFFFFFFu) {
+            if (Handler fn = find_syscall_handler(name)) {
+                u32 old32 = 0;
+                ucontext_t uc{};
+                uc.uc_mcontext.regs[0] = (h >= 0xFFFFFFF0u) ? static_cast<u64>(static_cast<i64>(static_cast<i32>(h))) : static_cast<u64>(h);
+                uc.uc_mcontext.regs[1] = reinterpret_cast<u64>(&base);
+                uc.uc_mcontext.regs[2] = reinterpret_cast<u64>(&size);
+                uc.uc_mcontext.regs[3] = new_prot;
+                uc.uc_mcontext.regs[4] = old_ptr ? reinterpret_cast<u64>(&old32) : 0;
+                Call c{&uc, t_self};
+                const NTSTATUS s = static_cast<NTSTATUS>(fn(c));
+                if (nt_success(s)) {
+                    write_u32(base_ptr, static_cast<u32>(base));
+                    write_u32(size_ptr, static_cast<u32>(size));
+                    if (old_ptr && is_writable_mem32(old_ptr, 4)) write_u32(old_ptr, old32);
+                }
+                return s;
+            }
+        }
         u32 old_prot = 0;
         NTSTATUS s = AddressSpace::get().protect(base, size, new_prot, old_prot);
         if (nt_success(s)) {
@@ -421,7 +481,10 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         return st::OBJECT_NAME_NOT_FOUND;
     }
     if (std::strcmp(name, "NtMapCMFModule") == 0) {
-        return st::NOT_SUPPORTED;
+        return 0xC0000098u;  // STATUS_FILE_INVALID (matches kernel/src/nt/system.cpp)
+    }
+    if (std::strcmp(name, "NtQueryDebugFilterState") == 0) {
+        return st::SUCCESS;  // FALSE (matches kernel/src/nt/system.cpp)
     }
     if (std::strcmp(name, "NtQuerySystemEnvironmentValue") == 0 ||
         std::strcmp(name, "NtQuerySystemEnvironmentValueEx") == 0) {
@@ -1062,6 +1125,29 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     auto narrow_iosb = [](u32 iosb32_addr) -> u64 {
         return iosb32_addr ? (static_cast<u64>(iosb32_addr) | kNarrowBlock) : 0;
     };
+
+    // -- Remote/self memory read & write --
+    if (std::strcmp(name, "NtReadVirtualMemory") == 0 ||
+        std::strcmp(name, "NtWriteVirtualMemory") == 0) {
+        const u64 proc = expand_handle(arg32(r, sp, 0));
+        const u64 base = static_cast<u64>(arg32(r, sp, 1));
+        const u64 buf = static_cast<u64>(arg32(r, sp, 2));
+        const u64 len = static_cast<u64>(arg32(r, sp, 3));
+        const u32 out32 = arg32(r, sp, 4);
+        u64* done64 = out32 ? scratch.alloc<u64>(1) : nullptr;
+        if (done64) *done64 = 0;
+        const NTSTATUS s = call_nt64(name, {proc, base, buf, len, reinterpret_cast<u64>(done64)});
+        if (out32 && done64 && is_writable_mem32(out32, 4)) {
+            write_u32(out32, static_cast<u32>(*done64));
+        }
+        if (!nt_success(s)) {
+            PN_INFO("[wp81-vm] %s(h=0x%llx base=0x%llx len=0x%llx) -> 0x%08x",
+                    name, static_cast<unsigned long long>(proc),
+                    static_cast<unsigned long long>(base),
+                    static_cast<unsigned long long>(len), s);
+        }
+        return s;
+    }
 
     // -- File I/O --
     if (std::strcmp(name, "NtCreateFile") == 0) {
@@ -2307,7 +2393,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         const u64 port = expand_handle(arg32(r, sp, 0));
         const u32 req32 = arg32(r, sp, 1);
         const u32 rep32 = arg32(r, sp, 2);
-        if (auto po = handles().get(port); po && po->kind == "wp81_csr") {
+        if (auto po = handles().get(port); po && po->kind && std::strcmp(po->kind, "wp81_csr") == 0) {
             if (!req32 || !is_valid_mem32(req32, 0x24)) return st::ACCESS_VIOLATION;
             u16 total = 0;
             std::memcpy(&total, reinterpret_cast<const void*>(static_cast<uintptr_t>(req32 + 2)), 2);
@@ -2470,7 +2556,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         const u32 send32 = arg32(r, sp, 2);
         const u32 recv32 = arg32(r, sp, 4);
         const u32 len_ptr32 = arg32(r, sp, 5);
-        if (auto po = handles().get(port); po && po->kind == "wp81_csr") {
+        if (auto po = handles().get(port); po && po->kind && std::strcmp(po->kind, "wp81_csr") == 0) {
             u32 copy_len = 0x24u;
             u32 api_num = 0;
             if (send32 && is_valid_mem32(send32, 0x24)) {

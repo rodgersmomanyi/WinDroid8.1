@@ -583,12 +583,10 @@ NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
     teb->ClientId.UniqueThread = tid32;
     teb->ProcessEnvironmentBlock = peb_addr;
     teb->CurrentLocale = 0x0409u;  // en-US
-    // ActivationContextStack (at 0x184) & pointer (at 0x1A8)
-    const u32 act_cache = teb_addr + 0x184 + 4;
-    put_u32(act_cache, act_cache);
-    put_u32(act_cache + 4, act_cache);
-    put_u32(teb_addr + 0x184 + 0x0C, 2u);
-    put_u32(teb_addr + 0x1A8, teb_addr + 0x184);
+    // Leave TEB32+0x1A8 (ActivationContextStackPointer) as 0 (matching ntoskrnl!PspCreateThread).
+    // WP8.1 ntdll!RtlFreeActivationContextStack unconditionally calls RtlFreeHeap(ProcessHeap, 0, ptr)
+    // when this pointer is non-NULL on thread exit, which crashes with STATUS_HEAP_CORRUPTION (0xC0000374)
+    // if pointed at inline TEB memory. LdrInitializeThunk allocates it from ProcessHeap when needed.
     put_u32(teb_addr + 0x1D4, 0x4D8u);  // GdiTebBatch
     put_u32(teb_addr + 0x6B4, pid32);   // RealClientId.UniqueProcess
     put_u32(teb_addr + 0x6B8, tid32);   // RealClientId.UniqueThread
