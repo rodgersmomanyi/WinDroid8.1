@@ -11,6 +11,7 @@
 #include "../syscall.hpp"
 #include "../vm.hpp"
 #include "../wow/wow.hpp"
+#include "../wp81/wp81.hpp"
 #include "draw.hpp"
 #include "window.hpp"
 
@@ -273,11 +274,12 @@ NTSYS(NtGdiCreateDIBSection) {
         auto sec = ref_as<Section>(c.arg(1), pn::ObjType::Section, s);
         u64 offset = c.arg32(2), from = align_down(offset, kAllocationGranularity);
         if (!sec || sec->image || offset > sec->size || size > sec->size - offset) return 0;
+        const u64 zbits = (wow::active() || wp81::active()) ? wow::kZeroBits : 0;
         if (!nt_success(AddressSpace::get().map_view(b->view, offset - from + size, MEM_MAPPED, PAGE_READWRITE, sec->fd,
-                                                     sec->fd_base + from, true, sec, wow::zero_bits())))
+                                                     sec->fd_base + from, true, sec, zbits)))
             return 0;
         base = b->view + (offset - from);
-    } else if (!nt_success(AddressSpace::get().allocate(base, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, {wow::zero_bits()}))) {
+    } else if (!nt_success(AddressSpace::get().allocate(base, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, {(wow::active() || wp81::active()) ? wow::kZeroBits : 0}))) {
         return 0;
     }
     b->width = d.width;

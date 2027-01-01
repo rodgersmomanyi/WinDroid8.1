@@ -6,15 +6,19 @@
 // minuser.dll!SetProcessDpiAwarenessInternal (0x100181c4).
 #include "wp81.hpp"
 
+#include <ucontext.h>
 #include <unistd.h>
 
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
 #include <mutex>
+#include <vector>
 
 #include "../log.hpp"
 #include "../object.hpp"
+#include "../syscall.hpp"
 #include "../thread.hpp"
 #include "../vm.hpp"
 
@@ -75,8 +79,34 @@ bool is_writable32(u32 addr, u32 len) {
     return AddressSpace::get().writable(addr, len);
 }
 
+bool is_readable32(u32 addr, u32 len) {
+    if (addr == 0 || addr >= kWp81MaxUserAddress) return false;
+    if (static_cast<u64>(addr) + len > kWp81MaxUserAddress) return false;
+    return AddressSpace::get().readable(addr, len);
+}
+
+u32 read_u32(u32 addr) {
+    u32 v = 0;
+    std::memcpy(&v, reinterpret_cast<const void*>(static_cast<uintptr_t>(addr)), 4);
+    return v;
+}
+
+u64 read_u64(u32 addr) {
+    u64 v = 0;
+    std::memcpy(&v, reinterpret_cast<const void*>(static_cast<uintptr_t>(addr)), 8);
+    return v;
+}
+
+u8 read_u8(u32 addr) {
+    return *reinterpret_cast<const u8*>(static_cast<uintptr_t>(addr));
+}
+
 void write_u32(u32 addr, u32 v) {
     std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(addr)), &v, 4);
+}
+
+void write_u64(u32 addr, u64 v) {
+    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(addr)), &v, 8);
 }
 
 void write_u16(u32 addr, u16 v) {
@@ -89,6 +119,36 @@ void write_u8(u32 addr, u8 v) {
 
 void write_i32(u32 addr, i32 v) {
     std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(addr)), &v, 4);
+}
+
+NTSTATUS call_win32k64(const char* name, std::initializer_list<u64> args) {
+    Handler fn = find_syscall_handler(name);
+    if (!fn) return st::NOT_IMPLEMENTED;
+    ucontext_t uc{};
+    size_t i = 0;
+    for (u64 v : args) {
+        if (i < 8) uc.uc_mcontext.regs[i++] = v;
+    }
+    Call c{&uc, t_self};
+    return static_cast<NTSTATUS>(fn(c));
+}
+
+u64 stack_arg32(u32 sp, u32 idx) {
+    const u32 addr = sp + idx * 4u;
+    return is_readable32(addr, 4) ? static_cast<u64>(read_u32(addr)) : 0ull;
+}
+
+// Helper for 64-bit host buffers passed into NtGdiDdDDI* thunks.
+template <typename T>
+void put_field(u8* buf, size_t off, T v) {
+    std::memcpy(buf + off, &v, sizeof(T));
+}
+
+template <typename T>
+T get_field(const u8* buf, size_t off) {
+    T v{};
+    std::memcpy(&v, buf + off, sizeof(T));
+    return v;
 }
 
 u32 current_pid32() {
@@ -197,7 +257,7 @@ bool ensure_user_shared_locked(Win32k32State& s, Arm32State& st) {
 
 }  // namespace
 
-NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 /*sp*/, Arm32State& st, bool& handled) {
+NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32State& st, bool& handled) {
     handled = false;
     Win32k32State& s = state();
 
@@ -323,10 +383,667 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 /*sp*/, Ar
             }
             return st::SUCCESS;
         }
+        // ---- D3DKMT 32->64 graphics kernel thunks (Lumia 930 WP8.1 gdi32.dll SSNs) ----
+        case 0x1052u: {  // D3DKMTAcquireKeyedMutex
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x20u)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x20]{};
+            put_field<u32>(b64, 0x00, read_u32(p + 0x00));
+            put_field<u64>(b64, 0x08, read_u64(p + 0x08));
+            put_field<u64>(b64, 0x10, static_cast<u64>(read_u32(p + 0x10)));
+            const NTSTATUS s = call_win32k64("NtGdiDdDDIAcquireKeyedMutex", {reinterpret_cast<u64>(b64)});
+            if (nt_success(s)) write_u64(p + 0x18, get_field<u64>(b64, 0x18));
+            return s;
+        }
+        case 0x1053u: {  // D3DKMTAcquireKeyedMutex2
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x28u)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x30]{};
+            put_field<u32>(b64, 0x00, read_u32(p + 0x00));
+            put_field<u64>(b64, 0x08, read_u64(p + 0x08));
+            put_field<u64>(b64, 0x10, static_cast<u64>(read_u32(p + 0x10)));
+            put_field<u64>(b64, 0x20, static_cast<u64>(read_u32(p + 0x20)));
+            put_field<u32>(b64, 0x28, read_u32(p + 0x24));
+            const NTSTATUS s = call_win32k64("NtGdiDdDDIAcquireKeyedMutex2", {reinterpret_cast<u64>(b64)});
+            if (nt_success(s)) write_u64(p + 0x18, get_field<u64>(b64, 0x18));
+            return s;
+        }
+        case 0x1056u:  // D3DKMTCheckMonitorPowerState
+        case 0x1059u:  // D3DKMTCheckSharedResourceAccess
+        case 0x105au:  // D3DKMTCheckVidPnExclusiveOwnership
+        case 0x10a1u:  // D3DKMTReleaseProcessVidPnSourceOwners
+        case 0x10a6u:  // D3DKMTSetDisplayMode
+        case 0x10acu:  // D3DKMTSetVidPnSourceOwner
+        case 0x10adu: { // D3DKMTSetVidPnSourceOwner1
+            handled = true;
+            if (!r[0]) return st::INVALID_PARAMETER;
+            return st::SUCCESS;
+        }
+        case 0x105bu: {  // D3DKMTCloseAdapter
+            handled = true;
+            return call_win32k64("NtGdiDdDDICloseAdapter", {r[0]});
+        }
+        case 0x105cu: {  // D3DKMTConfigureSharedResource
+            handled = true;
+            const u32 p = r[0];
+            if (!is_readable32(p, 0x14u)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x20]{};
+            put_field<u32>(b64, 0x00, read_u32(p + 0x00));
+            put_field<u32>(b64, 0x04, read_u32(p + 0x04));
+            put_field<u8>(b64, 0x08, read_u8(p + 0x08));
+            const u32 hp32 = read_u32(p + 0x0C);
+            put_field<u64>(b64, 0x10, hp32 == 0xFFFFFFFFu ? ~0ull : static_cast<u64>(hp32));
+            put_field<u8>(b64, 0x18, read_u8(p + 0x10));
+            return call_win32k64("NtGdiDdDDIConfigureSharedResource", {reinterpret_cast<u64>(b64)});
+        }
+        case 0x105du: {  // D3DKMTCreateAllocation2
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x28u)) return st::ACCESS_VIOLATION;
+            const u32 num = read_u32(p + 0x1C);
+            const u32 infos32 = read_u32(p + 0x20);
+            if (num > 4096u) return st::INVALID_PARAMETER;
+            if (num > 0 && !is_writable32(infos32, num * 0x38u)) return st::ACCESS_VIOLATION;
+            std::vector<u8> infos64(static_cast<size_t>(num) * 0x28u, 0);
+            for (u32 i = 0; i < num; ++i) {
+                const u32 src = infos32 + i * 0x38u;
+                u8* dst = infos64.data() + static_cast<size_t>(i) * 0x28u;
+                put_field<u32>(dst, 0x00, read_u32(src + 0x00));
+                put_field<u64>(dst, 0x08, static_cast<u64>(read_u32(src + 0x04)));
+                put_field<u64>(dst, 0x10, static_cast<u64>(read_u32(src + 0x08)));
+                put_field<u32>(dst, 0x18, read_u32(src + 0x0C));
+                put_field<u32>(dst, 0x1C, read_u32(src + 0x10));
+                put_field<u32>(dst, 0x20, read_u32(src + 0x14));
+            }
+            alignas(8) u8 b64[0x40]{};
+            put_field<u32>(b64, 0x00, read_u32(p + 0x00));  // hDevice
+            put_field<u32>(b64, 0x04, read_u32(p + 0x04));  // hResource
+            put_field<u32>(b64, 0x08, read_u32(p + 0x08));  // hGlobalShare
+            put_field<u64>(b64, 0x10, static_cast<u64>(read_u32(p + 0x0C)));  // pPrivateRuntimeData
+            put_field<u32>(b64, 0x18, read_u32(p + 0x10));                    // PrivateRuntimeDataSize
+            put_field<u64>(b64, 0x20, static_cast<u64>(read_u32(p + 0x14)));  // pPrivateDriverData
+            put_field<u32>(b64, 0x28, read_u32(p + 0x18));                    // PrivateDriverDataSize
+            put_field<u32>(b64, 0x2C, num);
+            put_field<u64>(b64, 0x30, num ? reinterpret_cast<u64>(infos64.data()) : 0ull);
+            put_field<u32>(b64, 0x38, read_u32(p + 0x24));  // Flags
+            const NTSTATUS s = call_win32k64("NtGdiDdDDICreateAllocation", {reinterpret_cast<u64>(b64)});
+            if (nt_success(s)) {
+                write_u32(p + 0x04, get_field<u32>(b64, 0x04));
+                write_u32(p + 0x08, get_field<u32>(b64, 0x08));
+                for (u32 i = 0; i < num; ++i) {
+                    const u8* src = infos64.data() + static_cast<size_t>(i) * 0x28u;
+                    write_u32(infos32 + i * 0x38u, get_field<u32>(src, 0x00));
+                }
+            }
+            return s;
+        }
+        case 0x105eu: {  // D3DKMTCreateContext
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x38u)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x60]{};
+            put_field<u32>(b64, 0x00, read_u32(p + 0x00));
+            put_field<u32>(b64, 0x04, read_u32(p + 0x04));
+            put_field<u32>(b64, 0x08, read_u32(p + 0x08));
+            put_field<u32>(b64, 0x0C, read_u32(p + 0x0C));
+            put_field<u64>(b64, 0x10, static_cast<u64>(read_u32(p + 0x10)));
+            put_field<u32>(b64, 0x18, read_u32(p + 0x14));
+            put_field<u32>(b64, 0x1C, read_u32(p + 0x18));
+            const NTSTATUS s = call_win32k64("NtGdiDdDDICreateContext", {reinterpret_cast<u64>(b64)});
+            if (nt_success(s)) {
+                const u64 cmd = get_field<u64>(b64, 0x28);
+                write_u32(p + 0x1C, get_field<u32>(b64, 0x20));
+                write_u32(p + 0x20, static_cast<u32>(cmd));
+                write_u32(p + 0x24, get_field<u32>(b64, 0x30));
+                write_u32(p + 0x28, static_cast<u32>(get_field<u64>(b64, 0x38)));
+                write_u32(p + 0x2C, get_field<u32>(b64, 0x40));
+                write_u32(p + 0x30, static_cast<u32>(get_field<u64>(b64, 0x48)));
+                write_u32(p + 0x34, get_field<u32>(b64, 0x50));
+            }
+            return s;
+        }
+        case 0x105fu: {  // D3DKMTCreateDCFromMemory
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x24u)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x40]{};
+            put_field<u64>(b64, 0x00, static_cast<u64>(read_u32(p + 0x00)));
+            put_field<u32>(b64, 0x08, read_u32(p + 0x04));
+            put_field<u32>(b64, 0x0C, read_u32(p + 0x08));
+            put_field<u32>(b64, 0x10, read_u32(p + 0x0C));
+            put_field<u32>(b64, 0x14, read_u32(p + 0x10));
+            put_field<u64>(b64, 0x18, static_cast<u64>(read_u32(p + 0x14)));
+            put_field<u64>(b64, 0x20, static_cast<u64>(read_u32(p + 0x18)));
+            const NTSTATUS s = call_win32k64("NtGdiDdDDICreateDCFromMemory", {reinterpret_cast<u64>(b64)});
+            if (nt_success(s)) {
+                write_u32(p + 0x1C, static_cast<u32>(get_field<u64>(b64, 0x28)));
+                write_u32(p + 0x20, static_cast<u32>(get_field<u64>(b64, 0x30)));
+            }
+            return s;
+        }
+        case 0x1060u: {  // D3DKMTCreateDevice
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x0Cu)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x40]{};
+            put_field<u32>(b64, 0x00, read_u32(p + 0x00));
+            put_field<u32>(b64, 0x08, read_u32(p + 0x04));
+            const NTSTATUS s = call_win32k64("NtGdiDdDDICreateDevice", {reinterpret_cast<u64>(b64)});
+            if (nt_success(s)) {
+                const u32 hdev = get_field<u32>(b64, 0x0C);
+                write_u32(p + 0x08, hdev);
+                PN_INFO("[wp81-w32k] D3DKMTCreateDevice(adapter=0x%08x) -> dev=0x%08x", read_u32(p), hdev);
+            }
+            return s;
+        }
+        case 0x1061u: {  // D3DKMTCreateKeyedMutex
+            handled = true;
+            return call_win32k64("NtGdiDdDDICreateKeyedMutex", {r[0]});
+        }
+        case 0x1062u: {  // D3DKMTCreateKeyedMutex2
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x1Cu)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x28]{};
+            put_field<u64>(b64, 0x00, read_u64(p + 0x00));
+            put_field<u64>(b64, 0x10, static_cast<u64>(read_u32(p + 0x10)));
+            put_field<u32>(b64, 0x18, read_u32(p + 0x14));
+            put_field<u32>(b64, 0x1C, read_u32(p + 0x18));
+            const NTSTATUS s = call_win32k64("NtGdiDdDDICreateKeyedMutex2", {reinterpret_cast<u64>(b64)});
+            if (nt_success(s)) {
+                write_u32(p + 0x08, get_field<u32>(b64, 0x08));
+                write_u32(p + 0x0C, get_field<u32>(b64, 0x0C));
+            }
+            return s;
+        }
+        case 0x1065u: {  // D3DKMTCreateSynchronizationObject2
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x60u)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x60]{};
+            std::memcpy(b64, reinterpret_cast<const void*>(static_cast<uintptr_t>(p)), 0x60u);
+            const NTSTATUS s = call_win32k64("NtGdiDdDDICreateSynchronizationObject", {reinterpret_cast<u64>(b64)});
+            if (nt_success(s)) {
+                const u32 type = read_u32(p + 0x08);
+                if (type == 5u) {
+                    write_u64(p + 0x18, get_field<u64>(b64, 0x18));
+                    write_u64(p + 0x20, get_field<u64>(b64, 0x20));
+                }
+                write_u32(p + 0x50, get_field<u32>(b64, 0x50));
+                write_u32(p + 0x58, get_field<u32>(b64, 0x58));
+            }
+            return s;
+        }
+        case 0x1066u: {  // D3DKMTDestroyAllocation
+            handled = true;
+            const u32 p = r[0];
+            if (!is_readable32(p, 0x10u)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x18]{};
+            put_field<u32>(b64, 0x00, read_u32(p + 0x00));
+            put_field<u32>(b64, 0x04, read_u32(p + 0x04));
+            put_field<u64>(b64, 0x08, static_cast<u64>(read_u32(p + 0x08)));
+            put_field<u32>(b64, 0x10, read_u32(p + 0x0C));
+            return call_win32k64("NtGdiDdDDIDestroyAllocation", {reinterpret_cast<u64>(b64)});
+        }
+        case 0x1067u: {  // D3DKMTDestroyContext
+            handled = true;
+            return call_win32k64("NtGdiDdDDIDestroyContext", {r[0]});
+        }
+        case 0x1068u: {  // D3DKMTDestroyDCFromMemory
+            handled = true;
+            const u32 p = r[0];
+            if (!is_readable32(p, 0x08u)) return st::ACCESS_VIOLATION;
+            u64 b64[2] = {static_cast<u64>(read_u32(p + 0x00)), static_cast<u64>(read_u32(p + 0x04))};
+            return call_win32k64("NtGdiDdDDIDestroyDCFromMemory", {reinterpret_cast<u64>(b64)});
+        }
+        case 0x1069u: {  // D3DKMTDestroyDevice
+            handled = true;
+            return call_win32k64("NtGdiDdDDIDestroyDevice", {r[0]});
+        }
+        case 0x106au: {  // D3DKMTDestroyKeyedMutex
+            handled = true;
+            return call_win32k64("NtGdiDdDDIDestroyKeyedMutex", {r[0]});
+        }
+        case 0x106du: {  // D3DKMTDestroySynchronizationObject
+            handled = true;
+            return call_win32k64("NtGdiDdDDIDestroySynchronizationObject", {r[0]});
+        }
+        case 0x106eu: {  // D3DKMTEnumAdapters
+            handled = true;
+            return call_win32k64("NtGdiDdDDIEnumAdapters", {r[0]});
+        }
+        case 0x106fu: {  // D3DKMTEscape
+            handled = true;
+            const u32 p = r[0];
+            if (!is_readable32(p, 0x1Cu)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x28]{};
+            put_field<u32>(b64, 0x00, read_u32(p + 0x00));
+            put_field<u32>(b64, 0x04, read_u32(p + 0x04));
+            put_field<u32>(b64, 0x08, read_u32(p + 0x08));
+            put_field<u32>(b64, 0x0C, read_u32(p + 0x0C));
+            put_field<u64>(b64, 0x10, static_cast<u64>(read_u32(p + 0x10)));
+            put_field<u32>(b64, 0x18, read_u32(p + 0x14));
+            put_field<u32>(b64, 0x1C, read_u32(p + 0x18));
+            return call_win32k64("NtGdiDdDDIEscape", {reinterpret_cast<u64>(b64)});
+        }
+        case 0x1072u: {  // D3DKMTGetContextInProcessSchedulingPriority
+            handled = true;
+            return call_win32k64("NtGdiDdDDIGetContextInProcessSchedulingPriority", {r[0]});
+        }
+        case 0x1073u: {  // D3DKMTGetContextSchedulingPriority
+            handled = true;
+            return call_win32k64("NtGdiDdDDIGetContextSchedulingPriority", {r[0]});
+        }
+        case 0x1074u: {  // D3DKMTGetDeviceState
+            handled = true;
+            return call_win32k64("NtGdiDdDDIGetDeviceState", {r[0]});
+        }
+        case 0x1075u: {  // D3DKMTGetDisplayModeList
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x10u)) return st::ACCESS_VIOLATION;
+            const u32 list = read_u32(p + 0x08);
+            const u32 count = read_u32(p + 0x0C);
+            if (!list) {
+                write_u32(p + 0x0C, 1u);
+                return st::SUCCESS;
+            }
+            if (count < 1u) {
+                write_u32(p + 0x0C, 1u);
+                return st::BUFFER_TOO_SMALL;
+            }
+            if (!is_writable32(list, 0x2Cu)) return st::ACCESS_VIOLATION;
+            std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(list)), 0, 0x2Cu);
+            write_u32(list + 0x00, static_cast<u32>(kScreenW));
+            write_u32(list + 0x04, static_cast<u32>(kScreenH));
+            write_u32(list + 0x08, 22u);  // D3DDDIFMT_X8R8G8B8
+            write_u32(list + 0x0C, 60u);  // IntegerRefreshRate
+            write_u32(list + 0x10, 60u);  // RefreshRate.Numerator
+            write_u32(list + 0x14, 1u);   // RefreshRate.Denominator
+            write_u32(list + 0x18, 1u);   // D3DDDI_SCANLINEORDERING_PROGRESSIVE
+            write_u32(p + 0x0C, 1u);
+            return st::SUCCESS;
+        }
+        case 0x1076u: {  // D3DKMTGetMultisampleMethodList
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x1Cu)) return st::ACCESS_VIOLATION;
+            const u32 list = read_u32(p + 0x14);
+            const u32 count = read_u32(p + 0x18);
+            if (!list) {
+                write_u32(p + 0x18, 1u);
+                return st::SUCCESS;
+            }
+            if (count < 1u) {
+                write_u32(p + 0x18, 1u);
+                return st::BUFFER_TOO_SMALL;
+            }
+            if (!is_writable32(list, 8u)) return st::ACCESS_VIOLATION;
+            write_u32(list + 0x00, 1u);  // NumSamples
+            write_u32(list + 0x04, 0u);  // NumQualityLevels
+            write_u32(p + 0x18, 1u);
+            return st::SUCCESS;
+        }
+        case 0x107au: {  // D3DKMTGetProcessSchedulingPriorityClass
+            handled = true;
+            if (r[1] && is_writable32(r[1], 4)) write_u32(r[1], 0u);
+            return st::SUCCESS;
+        }
+        case 0x107cu: {  // D3DKMTGetScanLine
+            handled = true;
+            return call_win32k64("NtGdiDdDDIGetScanLine", {r[0]});
+        }
+        case 0x107eu: {  // D3DKMTGetSharedResourceAdapterLuid
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x10u)) return st::ACCESS_VIOLATION;
+            write_u32(p + 0x08, 0x9A5Eu);
+            write_u32(p + 0x0C, 0u);
+            return st::SUCCESS;
+        }
+        case 0x1080u: {  // D3DKMTLock
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x1Cu)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x28]{};
+            put_field<u32>(b64, 0x00, read_u32(p + 0x00));
+            put_field<u32>(b64, 0x04, read_u32(p + 0x04));
+            put_field<u32>(b64, 0x08, read_u32(p + 0x08));
+            put_field<u32>(b64, 0x0C, read_u32(p + 0x0C));
+            put_field<u64>(b64, 0x10, static_cast<u64>(read_u32(p + 0x10)));
+            put_field<u32>(b64, 0x20, read_u32(p + 0x18));
+            const NTSTATUS s = call_win32k64("NtGdiDdDDILock", {reinterpret_cast<u64>(b64)});
+            if (nt_success(s)) {
+                write_u32(p + 0x14, static_cast<u32>(get_field<u64>(b64, 0x18)));
+            }
+            return s;
+        }
+        case 0x1085u: {  // D3DKMTOpenAdapterFromDeviceName
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x10u)) return st::ACCESS_VIOLATION;
+            write_u32(p + 0x04, 0x40000040u);
+            write_u32(p + 0x08, 0x9A5Eu);
+            write_u32(p + 0x0C, 0u);
+            return st::SUCCESS;
+        }
+        case 0x1086u: {  // D3DKMTOpenAdapterFromHdc
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x14u)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x18]{};
+            put_field<u64>(b64, 0x00, static_cast<u64>(read_u32(p + 0x00)));
+            const NTSTATUS s = call_win32k64("NtGdiDdDDIOpenAdapterFromHdc", {reinterpret_cast<u64>(b64)});
+            if (nt_success(s)) {
+                write_u32(p + 0x04, get_field<u32>(b64, 0x08));
+                write_u32(p + 0x08, get_field<u32>(b64, 0x0C));
+                write_u32(p + 0x0C, get_field<u32>(b64, 0x10));
+                write_u32(p + 0x10, get_field<u32>(b64, 0x14));
+            }
+            return s;
+        }
+        case 0x1087u: {  // D3DKMTOpenAdapterFromLuid
+            handled = true;
+            return call_win32k64("NtGdiDdDDIOpenAdapterFromLuid", {r[0]});
+        }
+        case 0x1088u: {  // D3DKMTOpenKeyedMutex
+            handled = true;
+            return call_win32k64("NtGdiDdDDIOpenKeyedMutex", {r[0]});
+        }
+        case 0x1089u: {  // D3DKMTOpenKeyedMutex2
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x10u)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x18]{};
+            put_field<u32>(b64, 0x00, read_u32(p + 0x00));
+            put_field<u64>(b64, 0x08, static_cast<u64>(read_u32(p + 0x08)));
+            put_field<u32>(b64, 0x10, read_u32(p + 0x0C));
+            const NTSTATUS s = call_win32k64("NtGdiDdDDIOpenKeyedMutex2", {reinterpret_cast<u64>(b64)});
+            if (nt_success(s)) write_u32(p + 0x04, get_field<u32>(b64, 0x04));
+            return s;
+        }
+        case 0x108bu: {  // D3DKMTOpenResource2
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x2Cu)) return st::ACCESS_VIOLATION;
+            const u32 num = read_u32(p + 0x08);
+            const u32 infos32 = read_u32(p + 0x0C);
+            if (num > 4096u) return st::INVALID_PARAMETER;
+            if (num > 0 && !is_writable32(infos32, num * 0x30u)) return st::ACCESS_VIOLATION;
+            std::vector<u8> infos64(static_cast<size_t>(num) * 0x50u, 0);
+            alignas(8) u8 b64[0x50]{};
+            put_field<u32>(b64, 0x00, read_u32(p + 0x00));  // hDevice
+            put_field<u32>(b64, 0x04, read_u32(p + 0x04));  // hGlobalShare
+            put_field<u32>(b64, 0x08, num);
+            put_field<u64>(b64, 0x10, num ? reinterpret_cast<u64>(infos64.data()) : 0ull);
+            put_field<u64>(b64, 0x18, static_cast<u64>(read_u32(p + 0x10)));
+            put_field<u32>(b64, 0x20, read_u32(p + 0x14));
+            put_field<u64>(b64, 0x28, static_cast<u64>(read_u32(p + 0x18)));
+            put_field<u32>(b64, 0x30, read_u32(p + 0x1C));
+            put_field<u64>(b64, 0x38, static_cast<u64>(read_u32(p + 0x20)));
+            put_field<u32>(b64, 0x40, read_u32(p + 0x24));
+            const NTSTATUS s = call_win32k64("NtGdiDdDDIOpenResource", {reinterpret_cast<u64>(b64)});
+            if (nt_success(s)) {
+                write_u32(p + 0x24, get_field<u32>(b64, 0x40));
+                write_u32(p + 0x28, get_field<u32>(b64, 0x44));
+                for (u32 i = 0; i < num; ++i) {
+                    const u8* src = infos64.data() + static_cast<size_t>(i) * 0x50u;
+                    const u32 dst = infos32 + i * 0x30u;
+                    write_u32(dst + 0x00, get_field<u32>(src, 0x00));
+                    write_u32(dst + 0x04, static_cast<u32>(get_field<u64>(src, 0x08)));
+                    write_u32(dst + 0x08, get_field<u32>(src, 0x10));
+                }
+            }
+            return s;
+        }
+        case 0x108cu: {  // D3DKMTOpenResourceFromNtHandle
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x3Cu)) return st::ACCESS_VIOLATION;
+            const u32 num = read_u32(p + 0x08);
+            const u32 infos32 = read_u32(p + 0x0C);
+            if (num > 4096u) return st::INVALID_PARAMETER;
+            if (num > 0 && !is_writable32(infos32, num * 0x30u)) return st::ACCESS_VIOLATION;
+            std::vector<u8> infos64(static_cast<size_t>(num) * 0x50u, 0);
+            alignas(8) u8 b64[0x70]{};
+            put_field<u32>(b64, 0x00, read_u32(p + 0x00));
+            put_field<u64>(b64, 0x08, static_cast<u64>(read_u32(p + 0x04)));
+            put_field<u32>(b64, 0x10, num);
+            put_field<u64>(b64, 0x18, num ? reinterpret_cast<u64>(infos64.data()) : 0ull);
+            put_field<u32>(b64, 0x20, read_u32(p + 0x10));
+            put_field<u64>(b64, 0x28, static_cast<u64>(read_u32(p + 0x14)));
+            put_field<u32>(b64, 0x30, read_u32(p + 0x18));
+            put_field<u64>(b64, 0x38, static_cast<u64>(read_u32(p + 0x1C)));
+            put_field<u32>(b64, 0x40, read_u32(p + 0x20));
+            put_field<u64>(b64, 0x48, static_cast<u64>(read_u32(p + 0x24)));
+            put_field<u64>(b64, 0x58, static_cast<u64>(read_u32(p + 0x30)));
+            put_field<u32>(b64, 0x60, read_u32(p + 0x34));
+            const NTSTATUS s = call_win32k64("NtGdiDdDDIOpenResourceFromNtHandle", {reinterpret_cast<u64>(b64)});
+            if (nt_success(s)) {
+                write_u32(p + 0x20, get_field<u32>(b64, 0x40));
+                write_u32(p + 0x28, get_field<u32>(b64, 0x50));
+                write_u32(p + 0x2C, get_field<u32>(b64, 0x54));
+                write_u32(p + 0x38, get_field<u32>(b64, 0x64));
+                for (u32 i = 0; i < num; ++i) {
+                    const u8* src = infos64.data() + static_cast<size_t>(i) * 0x50u;
+                    const u32 dst = infos32 + i * 0x30u;
+                    write_u32(dst + 0x00, get_field<u32>(src, 0x00));
+                    write_u32(dst + 0x04, static_cast<u32>(get_field<u64>(src, 0x08)));
+                    write_u32(dst + 0x08, get_field<u32>(src, 0x10));
+                }
+            }
+            return s;
+        }
+        case 0x108du: {  // D3DKMTOpenSyncObjectFromNtHandle
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x08u)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x10]{};
+            put_field<u64>(b64, 0x00, static_cast<u64>(read_u32(p + 0x00)));
+            const NTSTATUS s = call_win32k64("NtGdiDdDDIOpenSyncObjectFromNtHandle", {reinterpret_cast<u64>(b64)});
+            if (nt_success(s)) write_u32(p + 0x04, get_field<u32>(b64, 0x08));
+            return s;
+        }
+        case 0x108eu: {  // D3DKMTOpenSynchronizationObject
+            handled = true;
+            return call_win32k64("NtGdiDdDDIOpenSynchronizationObject", {r[0]});
+        }
+        case 0x1096u: {  // D3DKMTPresent
+            handled = true;
+            const u32 p = r[0];
+            if (!is_readable32(p, 0x4Cu)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x5B0]{};
+            const u32 hctx = read_u32(p + 0x00);
+            const u32 hwnd = read_u32(p + 0x04);
+            const u32 hsrc = read_u32(p + 0x0C);
+            const u32 flags = read_u32(p + 0x48);
+            put_field<u32>(b64, 0x00, hctx);
+            put_field<u64>(b64, 0x08, static_cast<u64>(hwnd));
+            put_field<u32>(b64, 0x10, read_u32(p + 0x08));  // VidPnSourceId
+            put_field<u32>(b64, 0x14, hsrc);
+            put_field<u32>(b64, 0x18, read_u32(p + 0x10));  // hDestination
+            put_field<u32>(b64, 0x1C, read_u32(p + 0x14));  // Color
+            std::memcpy(b64 + 0x20, reinterpret_cast<const void*>(static_cast<uintptr_t>(p + 0x18)), 16);  // DstRect
+            std::memcpy(b64 + 0x30, reinterpret_cast<const void*>(static_cast<uintptr_t>(p + 0x28)), 16);  // SrcRect
+            put_field<u32>(b64, 0x40, read_u32(p + 0x38));  // SubRectCnt
+            put_field<u64>(b64, 0x48, static_cast<u64>(read_u32(p + 0x3C)));  // pSrcSubRects
+            put_field<u32>(b64, 0x50, read_u32(p + 0x40));  // PresentCount
+            put_field<u32>(b64, 0x54, read_u32(p + 0x44));  // FlipInterval
+            put_field<u32>(b64, 0x58, flags);
+            const NTSTATUS s = call_win32k64("NtGdiDdDDIPresent", {reinterpret_cast<u64>(b64)});
+            static std::atomic<u32> s_presents{0};
+            const u32 n = s_presents.fetch_add(1, std::memory_order_relaxed);
+            if (n < 5u || !nt_success(s)) {
+                PN_INFO("[wp81-w32k] D3DKMTPresent #%u(ctx=0x%08x hwnd=0x%08x src=0x%08x flags=0x%x) -> 0x%08x",
+                        n + 1u, hctx, hwnd, hsrc, flags, s);
+            }
+            return s;
+        }
+        case 0x1098u: {  // D3DKMTQueryAdapterInfo
+            handled = true;
+            const u32 p = r[0];
+            if (!is_readable32(p, 0x10u)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x18]{};
+            put_field<u32>(b64, 0x00, read_u32(p + 0x00));
+            put_field<u32>(b64, 0x04, read_u32(p + 0x04));
+            put_field<u64>(b64, 0x08, static_cast<u64>(read_u32(p + 0x08)));
+            put_field<u32>(b64, 0x10, read_u32(p + 0x0C));
+            return call_win32k64("NtGdiDdDDIQueryAdapterInfo", {reinterpret_cast<u64>(b64)});
+        }
+        case 0x109bu: {  // D3DKMTQueryResourceInfo
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x1Cu)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x28]{};
+            put_field<u32>(b64, 0x00, read_u32(p + 0x00));
+            put_field<u32>(b64, 0x04, read_u32(p + 0x04));
+            put_field<u64>(b64, 0x08, static_cast<u64>(read_u32(p + 0x08)));
+            const NTSTATUS s = call_win32k64("NtGdiDdDDIQueryResourceInfo", {reinterpret_cast<u64>(b64)});
+            if (nt_success(s)) {
+                write_u32(p + 0x0C, get_field<u32>(b64, 0x10));
+                write_u32(p + 0x10, get_field<u32>(b64, 0x14));
+                write_u32(p + 0x14, get_field<u32>(b64, 0x18));
+                write_u32(p + 0x18, get_field<u32>(b64, 0x1C));
+            }
+            return s;
+        }
+        case 0x109cu: {  // D3DKMTQueryResourceInfoFromNtHandle
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x1Cu)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x30]{};
+            put_field<u32>(b64, 0x00, read_u32(p + 0x00));
+            put_field<u64>(b64, 0x08, static_cast<u64>(read_u32(p + 0x04)));
+            put_field<u64>(b64, 0x10, static_cast<u64>(read_u32(p + 0x08)));
+            const NTSTATUS s = call_win32k64("NtGdiDdDDIQueryResourceInfoFromNtHandle", {reinterpret_cast<u64>(b64)});
+            if (nt_success(s)) {
+                write_u32(p + 0x0C, get_field<u32>(b64, 0x18));
+                write_u32(p + 0x10, get_field<u32>(b64, 0x1C));
+                write_u32(p + 0x14, get_field<u32>(b64, 0x20));
+                write_u32(p + 0x18, get_field<u32>(b64, 0x24));
+            }
+            return s;
+        }
+        case 0x109fu: {  // D3DKMTReleaseKeyedMutex
+            handled = true;
+            return call_win32k64("NtGdiDdDDIReleaseKeyedMutex", {r[0]});
+        }
+        case 0x10a0u: {  // D3DKMTReleaseKeyedMutex2
+            handled = true;
+            const u32 p = r[0];
+            if (!is_readable32(p, 0x20u)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x28]{};
+            put_field<u32>(b64, 0x00, read_u32(p + 0x00));
+            put_field<u64>(b64, 0x08, read_u64(p + 0x08));
+            put_field<u64>(b64, 0x10, read_u64(p + 0x10));
+            put_field<u64>(b64, 0x18, static_cast<u64>(read_u32(p + 0x18)));
+            put_field<u32>(b64, 0x20, read_u32(p + 0x1C));
+            return call_win32k64("NtGdiDdDDIReleaseKeyedMutex2", {reinterpret_cast<u64>(b64)});
+        }
+        case 0x10a2u: {  // D3DKMTRender
+            handled = true;
+            const u32 p = r[0];
+            if (!is_writable32(p, 0x30u)) return st::ACCESS_VIOLATION;
+            alignas(8) u8 b64[0x50]{};
+            put_field<u32>(b64, 0x00, read_u32(p + 0x00));  // hContext
+            put_field<u32>(b64, 0x04, read_u32(p + 0x04));  // CommandOffset
+            put_field<u32>(b64, 0x08, read_u32(p + 0x08));  // CommandLength
+            put_field<u32>(b64, 0x0C, read_u32(p + 0x0C));  // AllocationCount
+            put_field<u32>(b64, 0x10, read_u32(p + 0x10));  // PatchLocationCount
+            put_field<u32>(b64, 0x44, read_u32(p + 0x2C));  // Flags
+            const NTSTATUS s = call_win32k64("NtGdiDdDDIRender", {reinterpret_cast<u64>(b64)});
+            if (nt_success(s)) {
+                write_u32(p + 0x14, static_cast<u32>(get_field<u64>(b64, 0x18)));
+                write_u32(p + 0x18, get_field<u32>(b64, 0x20));
+                write_u32(p + 0x1C, static_cast<u32>(get_field<u64>(b64, 0x28)));
+                write_u32(p + 0x20, get_field<u32>(b64, 0x30));
+                write_u32(p + 0x24, static_cast<u32>(get_field<u64>(b64, 0x38)));
+                write_u32(p + 0x28, get_field<u32>(b64, 0x40));
+            }
+            return s;
+        }
+        case 0x10a4u: {  // D3DKMTSetContextInProcessSchedulingPriority
+            handled = true;
+            return call_win32k64("NtGdiDdDDISetContextInProcessSchedulingPriority", {r[0]});
+        }
+        case 0x10a5u: {  // D3DKMTSetContextSchedulingPriority
+            handled = true;
+            return call_win32k64("NtGdiDdDDISetContextSchedulingPriority", {r[0]});
+        }
         case 0x10a9u: {  // D3DKMTSetProcessSchedulingPriorityClass(hProc, prio) -> NTSTATUS
             handled = true;
             PN_INFO("[wp81-w32k] D3DKMTSetProcessSchedulingPriorityClass(proc=0x%08x prio=%u) -> 0", r[0], r[1]);
             return st::SUCCESS;
+        }
+        case 0x10aau: {  // D3DKMTSetQueuedLimit
+            handled = true;
+            return st::SUCCESS;
+        }
+        case 0x10aeu: {  // D3DKMTShareObjects(cObjects, pObjects, pObjAttr32, DesiredAccess, pSharedHandle32)
+            handled = true;
+            const u32 out32 = static_cast<u32>(stack_arg32(sp, 0));
+            if (!is_writable32(out32, 4)) return st::ACCESS_VIOLATION;
+            u64 h64 = 0;
+            const NTSTATUS s = call_win32k64("NtGdiDdDDIShareObjects", {
+                static_cast<u64>(r[0]),
+                static_cast<u64>(r[1]),
+                0ull,
+                static_cast<u64>(r[3]),
+                reinterpret_cast<u64>(&h64),
+            });
+            if (nt_success(s)) write_u32(out32, static_cast<u32>(h64));
+            return s;
+        }
+        case 0x10b1u: {  // D3DKMTSignalSynchronizationObject2
+            handled = true;
+            const u32 p = r[0];
+            if (!is_readable32(p, 0x198u)) return st::ACCESS_VIOLATION;
+            const u32 hctx = read_u32(p + 0x00);
+            const u32 count = read_u32(p + 0x04);
+            const u32 flags = read_u32(p + 0x88);
+            if (flags & 2u) {  // EnqueueCpuEvent
+                alignas(8) u8 b64[0x28]{};
+                u32 ctxs[1] = {hctx};
+                put_field<u32>(b64, 0x00, 0u);
+                put_field<u32>(b64, 0x10, flags);
+                put_field<u32>(b64, 0x14, 1u);
+                put_field<u64>(b64, 0x18, reinterpret_cast<u64>(ctxs));
+                put_field<u64>(b64, 0x20, static_cast<u64>(read_u32(p + 0x190)));
+                return call_win32k64("NtGdiDdDDISignalSynchronizationObjectFromGpu2", {reinterpret_cast<u64>(b64)});
+            }
+            if (count == 0) return st::SUCCESS;
+            if (count > 32u) return st::INVALID_PARAMETER;
+            alignas(8) u8 b64[0x18]{};
+            put_field<u32>(b64, 0x00, hctx);
+            put_field<u32>(b64, 0x04, count);
+            put_field<u64>(b64, 0x08, static_cast<u64>(p + 0x08));
+            put_field<u64>(b64, 0x10, read_u64(p + 0x190));
+            return call_win32k64("NtGdiDdDDISignalSynchronizationObjectFromGpu", {reinterpret_cast<u64>(b64)});
+        }
+        case 0x10b2u: {  // D3DKMTUnlock
+            handled = true;
+            return st::SUCCESS;
+        }
+        case 0x10b6u: {  // D3DKMTWaitForSynchronizationObject2
+            handled = true;
+            const u32 p = r[0];
+            if (!is_readable32(p, 0x90u)) return st::ACCESS_VIOLATION;
+            const u32 count = read_u32(p + 0x04);
+            if (count == 0) return st::SUCCESS;
+            if (count > 32u) return st::INVALID_PARAMETER;
+            alignas(8) u8 b64[0x18]{};
+            put_field<u32>(b64, 0x00, read_u32(p + 0x00));
+            put_field<u32>(b64, 0x04, count);
+            put_field<u64>(b64, 0x08, static_cast<u64>(p + 0x08));
+            put_field<u64>(b64, 0x10, read_u64(p + 0x88));
+            return call_win32k64("NtGdiDdDDIWaitForSynchronizationObjectFromGpu", {reinterpret_cast<u64>(b64)});
+        }
+        case 0x10b7u:  // D3DKMTWaitForVerticalBlankEvent
+        case 0x10b8u: { // D3DKMTWaitForVerticalBlankEvent2
+            handled = true;
+            return call_win32k64("NtGdiDdDDIWaitForVerticalBlankEvent", {r[0]});
         }
         case 0x10beu: {  // NtGdiGetDeviceCaps(hdc, index) -> int
             handled = true;
@@ -401,6 +1118,18 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 /*sp*/, Ar
             handled = true;
             PN_INFO("[wp81-w32k] RegisterSessionProcess(r0=0x%08x r1=0x%08x) -> 1", r[0], r[1]);
             return 1u;
+        }
+        case 0x10ccu:  // RegisterNavigationWindowHandle
+        case 0x10cdu:  // RegisterSharedInputGlobal
+        case 0x10cfu:  // UnregisterNavigationWindowHandle
+        case 0x10f3u: { // UnregisterSessionPort
+            handled = true;
+            return 1u;
+        }
+        case 0x10e7u:  // CreateDCompositionHwndTarget
+        case 0x10e8u: { // DestroyDCompositionHwndTarget
+            handled = true;
+            return st::SUCCESS;
         }
         case 0x10ceu: {  // SetNavigationServiceSid(PSID) -> NTSTATUS
             handled = true;

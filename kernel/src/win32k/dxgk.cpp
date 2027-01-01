@@ -21,6 +21,7 @@
 #include "../syscall.hpp"
 #include "../vm.hpp"
 #include "../wow/wow.hpp"
+#include "../wp81/wp81.hpp"
 #include "dcomp.hpp"
 #include "dxgk.hpp"
 #include "gpu.hpp"
@@ -119,14 +120,15 @@ Object::~Object() {
     if (view) AddressSpace::get().unmap_view(view);
 }
 u64 Object::seen() {
-    if (!wow::active() || !in_session(memory)) return memory;
+    if ((!wow::active() && !wp81::active()) || !in_session(memory)) return memory;
     static std::mutex mu;
     std::lock_guard lk(mu);
     const u64 from = align_down(memory, kPage);
     if (!view) {
+        const u64 zbits = (wow::active() || wp81::active()) ? wow::kZeroBits : 0;
         const u64 all = align_up(memory + (type == Fence ? 8 : ::gpu::shared_tail_at(size ? size : 4096) + ::gpu::kSharedTail), kPage) - from;
         NTSTATUS s = AddressSpace::get().map_view(view, all, MEM_MAPPED, type == Fence ? PAGE_READONLY : PAGE_READWRITE, kSessionFd,
-                                                  from - kSessionBase, true, nullptr, wow::zero_bits());
+                                                  from - kSessionBase, true, nullptr, zbits);
         if (!nt_success(s)) return view = 0;
     }
     return view + (memory - from);
@@ -238,7 +240,7 @@ NTSYS(NtGdiDdDDIQueryAdapterInfo) {
         put(data, adapter_name(gpu));
         return st::SUCCESS;
     case 11: case 55: return number(0);     // CHECKDRIVERUPDATESTATUS: no driver is being replaced
-    case 13: case 56: return number(gpu ? 1105 : 2000);  // DRIVERVERSION: WDDM 1.1 goes with Direct3D 11.0's driver interface, 2.0 with WARP's
+    case 13: case 56: return number(gpu ? 1105 : (wp81::active() ? 1300 : 2000));  // DRIVERVERSION: WDDM 1.1 for Vulkan, 1.3 for WP8.1, 2.0 for W10M WARP
     case 15: case 57: return number(gpu ? 0x3 : 0x5);   // ADAPTERTYPE: renders, and shows or is software
     case 16:  // OUTPUTDUPLCONTEXTSCOUNT {source, how many programs copy its picture}
         if (size < 8) return st::BUFFER_TOO_SMALL;
@@ -455,7 +457,8 @@ NTSYS(NtGdiDdDDICreateContext) {
     o->type = Object::Context;
     o->by_gpu = device->by_gpu;
     o->size = kBuffers;
-    o->owned = nt_success(AddressSpace::get().allocate(o->memory, o->size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, {wow::zero_bits()}));
+    const u64 zbits = (wow::active() || wp81::active()) ? wow::kZeroBits : 0;
+    o->owned = nt_success(AddressSpace::get().allocate(o->memory, o->size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, {zbits}));
     if (!o->owned) return st::NO_MEMORY;
     *gp<u32>(p + 0x20) = add(o);
     *gp<u64>(p + 0x28) = o->memory;  // commands, allocations, patch locations
@@ -514,7 +517,8 @@ NTSYS(NtGdiDdDDICreateAllocation) {
         }
         if (!o->memory) {
             u64 size = o->size ? o->size : 4096;
-            o->owned = nt_success(AddressSpace::get().allocate(o->memory, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, {wow::zero_bits()}));
+            const u64 zbits = (wow::active() || wp81::active()) ? wow::kZeroBits : 0;
+            o->owned = nt_success(AddressSpace::get().allocate(o->memory, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, {zbits}));
             if (!o->owned) {
                 for (u32 h : made) drop(h);
                 return st::NO_MEMORY;
@@ -798,6 +802,18 @@ NTSYS(NtGdiDdDDIRender) {
         command[0] = 0x4B415953;
         command[1] = 8;
         give(o, std::move(w));
+    } else if (gp<u32>(p)[2] >= 0x10 && command[0] == 0x434E5953 && command[1] == 0x10) {
+        // 32-bit WP8.1 WARP SYNC {u32 'SYNC', u32 0x10, u32 start_event, u32 done_event}
+        Work w{Work::Commands, {}, {}, nullptr, nullptr};
+        w.drawing = drawings(*o, std::move(named));
+        NTSTATUS s = st::SUCCESS;
+        if (u64 h = command[2]) w.event = ref_as<pn::Event>(h, pn::ObjType::Event, s);
+        if (u64 h = command[3]; h && nt_success(s)) w.done = ref_as<pn::Event>(h, pn::ObjType::Event, s);
+        if (!nt_success(s)) return s;
+        if (w.done) w.releases = w.done->releases();
+        command[0] = 0x4B415953;
+        command[1] = 8;
+        give(o, std::move(w));
     } else {
         PN_INFO("[dxgk] command %08x (%u bytes) is not known", command[0], gp<u32>(p)[2]);
     }
@@ -859,10 +875,25 @@ NTSYS(NtGdiDdDDIEscape) {
     }
     switch (code) {
     case 0:
-        if (size != 0x38 || !find(gp<u32>(p)[1], Object::Device)) return st::INVALID_PARAMETER;
-        d[7] = 1;
-        d[8] = 0;
-        return st::SUCCESS;
+        if (!find(gp<u32>(p)[1], Object::Device)) return st::INVALID_PARAMETER;
+        if (size == 0x38) {
+            d[7] = 1;
+            d[8] = 0;
+            return st::SUCCESS;
+        }
+        if (wp81::active() && size >= 0x20 && size < 0x38) {
+            static bool s_logged_esc0 = false;
+            if (!s_logged_esc0) {
+                s_logged_esc0 = true;
+                PN_INFO("[dxgk-wp81] escape code=0 size=0x%x", size);
+            }
+            if (size == 0x28 || size == 0x2C) {
+                d[5] = 1;
+                d[6] = 0;
+            }
+            return st::SUCCESS;
+        }
+        return st::INVALID_PARAMETER;
     case 1:
         if (size != 0x10) return st::INVALID_PARAMETER;
         d[1] = 0;

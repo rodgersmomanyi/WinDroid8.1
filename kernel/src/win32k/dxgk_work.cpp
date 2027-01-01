@@ -16,6 +16,7 @@
 #include "../syscall.hpp"
 #include "../vm.hpp"
 #include "../wow/wow.hpp"
+#include "../wp81/wp81.hpp"
 #include "dxgk.hpp"
 #include "win32k.hpp"
 
@@ -41,7 +42,8 @@ u64 new_value(u64 first) {
     if (used == 0x10000) {
         u64 size = 0x10000;
         page = 0;
-        if (!nt_success(AddressSpace::get().allocate(page, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, {wow::zero_bits()}))) return 0;
+        const u64 zbits = (wow::active() || wp81::active()) ? wow::kZeroBits : 0;
+        if (!nt_success(AddressSpace::get().allocate(page, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE, {zbits}))) return 0;
         used = 0;
     }
     u64 at = page + used;

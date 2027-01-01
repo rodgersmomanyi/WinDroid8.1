@@ -436,6 +436,25 @@ void session_init_local(bool with_zygote) {
     int fd = static_cast<int>(syscall(SYS_memfd_create, "pocketnt-wp81-session", 0));
     if (fd < 0 || ftruncate(fd, static_cast<off_t>(kSessionSize)) != 0) fatal("memfd: %s", strerror(errno));
     keep_as(fd, kSessionFd);
+    if (fcntl(kFrameFd, F_GETFD) < 0) {
+        fd = static_cast<int>(syscall(SYS_memfd_create, "pocketnt-wp81-frame", 0));
+        if (fd < 0 || ftruncate(fd, static_cast<off_t>(kFrameSize)) != 0) fatal("memfd: %s", strerror(errno));
+        keep_as(fd, kFrameFd);
+        void* fm = mmap(nullptr, kFrameHeader, PROT_READ | PROT_WRITE, MAP_SHARED, kFrameFd, 0);
+        if (fm != MAP_FAILED) {
+            struct InitFrameHeader {
+                u32 magic, width, height, stride;
+                std::atomic<u64> frames;
+            };
+            auto* fh = reinterpret_cast<InitFrameHeader*>(fm);
+            fh->magic = 0x46544E50u;  // 'PNTF'
+            fh->width = 1080u;
+            fh->height = 1920u;
+            fh->stride = 1080u * 4u;
+            fh->frames.store(0, std::memory_order_release);
+            munmap(fm, kFrameHeader);
+        }
+    }
     fd = static_cast<int>(syscall(SYS_memfd_create, "pocketnt-wp81-time", 0));
     if (fd < 0 || ftruncate(fd, kPage) != 0) fatal("memfd: %s", strerror(errno));
     keep_as(fd, kTimeFd);
@@ -446,6 +465,7 @@ void session_init_local(bool with_zygote) {
     r->magic = kMagic;
     log_share(&r->log);
     setenv("POCKETNT_SESSION", "1", 1);
+    display_init(1080, 1920);
     if (with_zygote) {
         budget::init();
         zygote_start(false);

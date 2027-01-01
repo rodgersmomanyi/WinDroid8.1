@@ -43,7 +43,9 @@
 #include "../thread.hpp"
 #include "../timezone.hpp"
 #include "../vm.hpp"
+#include "../win32k/host.hpp"
 #include "../win32k/session.hpp"
+#include "../win32k/window.hpp"
 
 namespace pn::wp81 {
 
@@ -134,19 +136,31 @@ const u8* glyph5x7(char c) {
 }
 
 // Lightweight live WP8.1 Native Boot Framebuffer Server speaking Link.kt's exact protocol.
+// Shares PocketNT's kFrameFd (PNTF header + BGRX pixels) so scanout::flip() seamlessly takes
+// over the Android Surface the instant MobileUI.exe / starthost.exe presents its first frame.
 class BootDisplay {
 public:
+    struct FrameHeader {
+        u32 magic, width, height, stride;
+        std::atomic<u64> frames;
+    };
+
     bool start(const std::string& socket_name, i32 w, i32 h) {
         if (socket_name.empty()) return false;
         w_ = w;
         h_ = h;
         stride_ = w * 4;
-        const size_t total = static_cast<size_t>(stride_) * static_cast<size_t>(h_);
-        memfd_ = static_cast<int>(::syscall(SYS_memfd_create, "wp81fb", MFD_CLOEXEC));
-        if (memfd_ < 0 || ::ftruncate(memfd_, static_cast<off_t>(total)) != 0) return false;
-        void* p = ::mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, memfd_, 0);
+        memfd_ = win32k::kFrameFd;
+        void* p = ::mmap(nullptr, win32k::kFrameSize, PROT_READ | PROT_WRITE, MAP_SHARED, memfd_, 0);
         if (p == MAP_FAILED) return false;
-        pixels_ = static_cast<u32*>(p);
+        mapped_ = static_cast<u8*>(p);
+        hdr_ = reinterpret_cast<FrameHeader*>(mapped_);
+        hdr_->magic = 0x46544E50u;  // 'PNTF'
+        hdr_->width = static_cast<u32>(w_);
+        hdr_->height = static_cast<u32>(h_);
+        hdr_->stride = static_cast<u32>(stride_);
+        hdr_->frames.store(0, std::memory_order_release);
+        pixels_ = reinterpret_cast<u32*>(mapped_ + win32k::kFrameHeader);
 
         listen_fd_ = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (listen_fd_ < 0) return false;
@@ -166,6 +180,7 @@ public:
         active_.store(true);
         render();
         thread_ = std::thread([this] { serve(); });
+        flip_thread_ = std::thread([this] { watch_flips(); });
         return true;
     }
 
@@ -175,10 +190,12 @@ public:
             headline_ = headline;
             lines_ = lines;
         }
+        if (compositor_live_.load(std::memory_order_acquire)) return;
         render();
         notify_dirty();
     }
 
+    bool compositor_live() const { return compositor_live_.load(std::memory_order_acquire); }
     bool shutdown_requested() const { return shutdown_.load(); }
 
     void wait_until_shutdown() {
@@ -186,6 +203,8 @@ public:
         send_line("x 0\n");
         active_.store(false);
         if (listen_fd_ >= 0) ::shutdown(listen_fd_, SHUT_RDWR);
+        win32k::display().ev.notify_all();
+        if (flip_thread_.joinable()) flip_thread_.join();
         if (thread_.joinable()) thread_.join();
     }
 
@@ -211,18 +230,18 @@ private:
                 }
             }
             cx += 6 * scale;
-            if (cx + 6 * scale > w_ - 40) break;
+            if (cx + 6 * scale > w_ - 32) break;
         }
     }
 
     void render() {
-        if (!pixels_) return;
+        if (!pixels_ || compositor_live_.load(std::memory_order_acquire)) return;
         std::lock_guard<std::mutex> lk(mu_);
         // Classic Windows Phone 8.1 deep black boot background
         fill_rect(0, 0, w_, h_, 0xFF000000u);
         // Classic cyan WP8.1 4-pane logo centered in the upper third
-        const i32 tile = 110;
-        const i32 gap = 14;
+        const i32 tile = 84;
+        const i32 gap = 12;
         const i32 lx = (w_ - (tile * 2 + gap)) / 2;
         const i32 ly = h_ / 4 - tile;
         const u32 wp_blue = 0xFF1BA1E2u;  // BGRA for #1BA1E2
@@ -232,24 +251,27 @@ private:
         fill_rect(lx + tile + gap, ly + tile + gap, tile, tile, wp_blue);
 
         // Header
-        draw_text(90, ly + tile * 2 + gap + 90, "WINDOWS PHONE 8.1", 6, 0xFFFFFFFFu);
-        draw_text(90, ly + tile * 2 + gap + 160, headline_, 4, wp_blue);
+        draw_text(64, ly + tile * 2 + gap + 64, "WINDOWS PHONE 8.1", 5, 0xFFFFFFFFu);
+        draw_text(64, ly + tile * 2 + gap + 120, headline_, 3, wp_blue);
 
         // Diagnostic console box
-        const i32 box_y = ly + tile * 2 + gap + 260;
-        fill_rect(64, box_y, w_ - 128, 1200, 0xFF14100Bu);
-        fill_rect(64, box_y, w_ - 128, 6, wp_blue);
-        i32 ty = box_y + 44;
+        const i32 box_y = ly + tile * 2 + gap + 190;
+        const i32 box_h = 960;
+        fill_rect(48, box_y, w_ - 96, box_h, 0xFF14100Bu);
+        fill_rect(48, box_y, w_ - 96, 5, wp_blue);
+        i32 ty = box_y + 32;
         for (const auto& line : lines_) {
-            draw_text(96, ty, line, 4, 0xFFE8E2D8u);
-            ty += 52;
-            if (ty > box_y + 1140) break;
+            draw_text(72, ty, line, 3, 0xFFE8E2D8u);
+            ty += 38;
+            if (ty > box_y + box_h - 40) break;
         }
+        if (hdr_) hdr_->frames.fetch_add(1, std::memory_order_release);
     }
 
     void send_frame_fd(int fd) {
         char msg_buf[128];
-        const int n = std::snprintf(msg_buf, sizeof(msg_buf), "f %d %d %d 0\n", w_, h_, stride_);
+        const int n = std::snprintf(msg_buf, sizeof(msg_buf), "f %d %d %d %llu\n",
+                                    w_, h_, stride_, static_cast<unsigned long long>(win32k::kFrameHeader));
         iovec iov{};
         iov.iov_base = msg_buf;
         iov.iov_len = static_cast<size_t>(n);
@@ -278,6 +300,46 @@ private:
         char buf[64];
         std::snprintf(buf, sizeof(buf), "d 0 0 %d %d\n", w_, h_);
         send_line(buf);
+    }
+
+    void watch_flips() {
+        win32k::ShmEvent* ev = nullptr;
+        {
+            win32k::UserGuard g;
+            ev = &win32k::display().ev;
+        }
+        u32 seen_flips = 0;
+        while (active_.load()) {
+            const u32 seq = ev->seq.load();
+            win32k::Rect dirty{};
+            u32 now_flips = 0;
+            {
+                win32k::UserGuard g;
+                now_flips = win32k::display().flips.load(std::memory_order_acquire);
+                if (now_flips > seen_flips) {
+                    std::swap(dirty, win32k::display().dirty);
+                }
+            }
+            if (now_flips > seen_flips) {
+                if (seen_flips == 0) {
+                    compositor_live_.store(true, std::memory_order_release);
+                    PN_INFO("[wp81-scanout] FIRST NATIVE WP8.1 FRAME FLIPPED (%dx%d dirty=%d,%d,%d,%d)",
+                            w_, h_, dirty.left, dirty.top, dirty.right, dirty.bottom);
+                }
+                seen_flips = now_flips;
+                if (hdr_) hdr_->frames.fetch_add(1, std::memory_order_release);
+                if (dirty.empty()) {
+                    notify_dirty();
+                } else {
+                    char buf[64];
+                    std::snprintf(buf, sizeof(buf), "d %d %d %d %d\n",
+                                  dirty.left, dirty.top, dirty.width(), dirty.height());
+                    send_line(buf);
+                }
+                continue;
+            }
+            ev->wait(seq, 250);
+        }
     }
 
     void serve() {
@@ -309,18 +371,22 @@ private:
         }
     }
 
-    i32 w_ = 1440, h_ = 2560, stride_ = 1440 * 4;
+    i32 w_ = 1080, h_ = 1920, stride_ = 1080 * 4;
     int memfd_ = -1;
     int listen_fd_ = -1;
     int client_fd_ = -1;
+    u8* mapped_ = nullptr;
+    FrameHeader* hdr_ = nullptr;
     u32* pixels_ = nullptr;
     std::atomic<bool> active_{false};
+    std::atomic<bool> compositor_live_{false};
     std::atomic<bool> shutdown_{false};
     std::mutex mu_;
     std::mutex fd_mu_;
     std::string headline_ = "NT 6.3 ARM32 NATIVE BRING-UP";
     std::vector<std::string> lines_;
     std::thread thread_;
+    std::thread flip_thread_;
 };
 
 void wp81_crash_handler(int sig, siginfo_t* si, void* uctx) {
@@ -352,6 +418,10 @@ void install_crash_handler() {
 std::atomic<bool> g_zygote_ready{false};
 
 void init_pocketnt_for_wp81(const std::string& root_dir, u64 parent_pid, u64 token_state_val, bool with_zygote) {
+    g_config.build = kDefaultBuild;
+    g_config.screen_w = 1080;
+    g_config.screen_h = 1920;
+    g_config.phone_boot = true;
     win32k::session_init_local(with_zygote);
     if (with_zygote) g_zygote_ready.store(true, std::memory_order_release);
     AddressSpace::get().init();
@@ -1403,7 +1473,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
     init_pocketnt_for_wp81(root_dir, 0, 0, !kernel_args.empty());
 
     BootDisplay fb;
-    const bool has_fb = fb.start(session_socket, 1440, 2560);
+    const bool has_fb = fb.start(session_socket, 1080, 1920);
     std::vector<std::string> log_lines;
     std::mutex log_mu;
     auto push_line = [&](const std::string& headline, const std::string& line) {
@@ -1475,6 +1545,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
     bool saw_shutdown = false;
     bool saw_lsa = false;
     bool saw_epmapper = false;
+    bool saw_flip = false;
     bool started_mobileui = false;
     bool started_starthost = false;
     int ticks_since_start = 0;
@@ -1483,6 +1554,12 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
     while (!fb.shutdown_requested() && !stop_requested()) {
         ::usleep(250'000);
         ++ticks_since_start;
+
+        if (!saw_flip && win32k::display().flips.load(std::memory_order_acquire) > 0) {
+            saw_flip = true;
+            PN_INFO("[wp81-scanout] FIRST NATIVE WP8.1 FRAME FLIPPED (1080x1920 flips=%u)",
+                    win32k::display().flips.load(std::memory_order_acquire));
+        }
 
         if (!saw_shutdown && has_port(u"\\RPC Control\\WindowsShutdown")) {
             saw_shutdown = true;
