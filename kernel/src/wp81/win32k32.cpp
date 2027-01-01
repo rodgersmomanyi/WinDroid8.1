@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
 #include <mutex>
 #include <vector>
 
@@ -67,6 +68,11 @@ struct Win32k32State {
     u32 dcomp_conn = 0;
     u32 dcomp_next_synth = 0x00010000u;
     std::atomic<u64> dcomp_frame_id{1};
+    std::atomic<u64> next_bind_id{1};
+    std::atomic<u32> next_res_id{1};
+    std::atomic<u32> dcomp_batch_id{1};
+    std::shared_ptr<Event> tm_event;
+    u32 tm_section_handle = 0;
 };
 
 Win32k32State& state() {
@@ -346,6 +352,27 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
             write_u32(dm + 0xB8u, 60u);            // dmDisplayFrequency
             return st::SUCCESS;
         }
+        case 0x1015u: {  // NtBindCompositionSurface(hSurface, hD3DRes, pBindInfo_0x320, pBindIdOut_u64) -> NTSTATUS
+            handled = true;
+            if (!is_writable32(r[3], 8u)) return st::ACCESS_VIOLATION;
+            write_u64(r[3], s.next_bind_id.fetch_add(1, std::memory_order_relaxed));
+            return st::SUCCESS;
+        }
+        case 0x1018u: {  // NtCreateCompositionSurfaceHandle(pSecAttr, desiredAccess, phSurfaceOut) -> NTSTATUS
+            handled = true;
+            if (!is_writable32(r[2], 4u)) return st::ACCESS_VIOLATION;
+            u32 h_surf = 0;
+            if (t_self) {
+                auto obj = std::make_shared<Generic>(ObjType::Composition);
+                obj->kind = "wp81_comp_surface";
+                h_surf = static_cast<u32>(handles().insert(std::move(obj), 0x1FFFFFu));
+            } else {
+                std::lock_guard<std::mutex> lk(s.mu);
+                h_surf = s.dcomp_next_synth++;
+            }
+            write_u32(r[2], h_surf);
+            return st::SUCCESS;
+        }
         case 0x101bu: {  // NtDCompositionBeginFrame(hConn, pStats, pFrameIdOut) -> NTSTATUS
             handled = true;
             if (!is_writable32(r[2], 8u)) return st::ACCESS_VIOLATION;
@@ -353,11 +380,61 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
             write_u64(r[2], fid);
             return st::SUCCESS;
         }
+        case 0x101cu: {  // NtDCompositionCommitChannel(hChannel, pBatchIdOut_opt, pOutEnqueued_u8, bWait) -> NTSTATUS
+            handled = true;
+            if (!is_writable32(r[2], 1u)) return st::ACCESS_VIOLATION;
+            const u32 bid = s.dcomp_batch_id.fetch_add(1, std::memory_order_relaxed);
+            if (r[1] && is_writable32(r[1], 4u)) write_u32(r[1], bid);
+            write_u8(r[2], 1u);
+            return st::SUCCESS;
+        }
         case 0x101du:  // NtDCompositionConfirmFrame
         case 0x1027u:  // NtDCompositionDiscardFrame
         case 0x102au:  // NtDCompositionEnableMMCSS
         case 0x1039u: { // NtDCompositionRetireFrame
             handled = true;
+            return st::SUCCESS;
+        }
+        case 0x101fu: {  // NtDCompositionCreateSharedVisualHandle(hChannel, resId, flags, phOut) -> NTSTATUS
+            handled = true;
+            if (!is_writable32(r[3], 4u)) return st::ACCESS_VIOLATION;
+            u32 h_vis = 0;
+            if (t_self) {
+                auto obj = std::make_shared<Generic>(ObjType::Composition);
+                obj->kind = "wp81_dcomp_visual";
+                h_vis = static_cast<u32>(handles().insert(std::move(obj), 0x1FFFFFu));
+            } else {
+                std::lock_guard<std::mutex> lk(s.mu);
+                h_vis = s.dcomp_next_synth++;
+            }
+            write_u32(r[3], h_vis);
+            return st::SUCCESS;
+        }
+        case 0x1020u: {  // NtDCompositionCreateChannel(PHANDLE phChannelOut) -> NTSTATUS
+            handled = true;
+            if (!is_writable32(r[0], 4u)) return st::ACCESS_VIOLATION;
+            u32 h_chan = 0;
+            if (t_self) {
+                auto obj = std::make_shared<Generic>(ObjType::Composition);
+                obj->kind = "wp81_dcomp_chan";
+                h_chan = static_cast<u32>(handles().insert(std::move(obj), 0x1FFFFFu));
+            } else {
+                std::lock_guard<std::mutex> lk(s.mu);
+                h_chan = s.dcomp_next_synth++;
+            }
+            write_u32(r[0], h_chan);
+            return st::SUCCESS;
+        }
+        case 0x1023u: {  // NtDCompositionCreateResource(hChannel, resType, bShared, pResIdOut_u32) -> NTSTATUS
+            handled = true;
+            if (!is_writable32(r[3], 4u)) return st::ACCESS_VIOLATION;
+            write_u32(r[3], s.next_res_id.fetch_add(1, std::memory_order_relaxed));
+            return st::SUCCESS;
+        }
+        case 0x1024u: {  // NtDCompositionCurrentBatchId(hChannel, bConfirmed, pBatchIdOut_u32) -> NTSTATUS
+            handled = true;
+            if (!is_writable32(r[2], 4u)) return st::ACCESS_VIOLATION;
+            write_u32(r[2], s.dcomp_batch_id.load(std::memory_order_relaxed));
             return st::SUCCESS;
         }
         case 0x102du:  // NtDCompositionGetFrameLegacyTokens(pFrameId, pCountOut, pMoreOut, ...)
@@ -1191,6 +1268,53 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
         case 0x10f3u: { // UnregisterSessionPort
             handled = true;
             return 1u;
+        }
+        case 0x10dfu: {  // NtTokenManagerDeleteOutstandingDirectFlipTokens
+            handled = true;
+            return st::SUCCESS;
+        }
+        case 0x10e1u: {  // NtTokenManagerOpenEvent(PHANDLE phEventOut) -> NTSTATUS
+            handled = true;
+            if (!is_writable32(r[0], 4u)) return st::ACCESS_VIOLATION;
+            std::shared_ptr<Event> ev;
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                if (!s.tm_event) s.tm_event = std::make_shared<Event>(false, false);
+                ev = s.tm_event;
+            }
+            const u32 h = static_cast<u32>(handles().insert(ev, 0x1F0003u));
+            write_u32(r[0], h);
+            return st::SUCCESS;
+        }
+        case 0x10e2u: {  // NtTokenManagerOpenSection(PHANDLE phSectionOut, PSIZE_T pSizeOut) -> NTSTATUS
+            handled = true;
+            if (!is_writable32(r[0], 4u) || !is_writable32(r[1], 4u)) return st::ACCESS_VIOLATION;
+            u64 h64 = 0;
+            u64 max_sz64 = 0x10000ull;
+            const NTSTATUS res = call_win32k64("NtCreateSection", {
+                reinterpret_cast<u64>(&h64),
+                0xF001Full,
+                0ull,
+                reinterpret_cast<u64>(&max_sz64),
+                static_cast<u64>(PAGE_READWRITE),
+                0x08000000ull,  // SEC_COMMIT
+                0ull,
+            });
+            if (nt_success(res)) {
+                write_u32(r[0], static_cast<u32>(h64));
+                write_u32(r[1], 0x10000u);
+            }
+            return res;
+        }
+        case 0x10e3u: {  // NtTokenManagerThread(pInfo_0x4c) -> NTSTATUS
+            handled = true;
+            if (!is_readable32(r[0], 0x4Cu)) return st::ACCESS_VIOLATION;
+            const u32 h_stop = read_u32(r[0]);
+            auto stop_ev = h_stop ? handles().get(h_stop) : nullptr;
+            while (!stop_requested() && (!stop_ev || !stop_ev->signaled(t_self))) {
+                ::usleep(50'000);
+            }
+            return st::SUCCESS;
         }
         case 0x10e7u:  // CreateDCompositionHwndTarget
         case 0x10e8u: { // DestroyDCompositionHwndTarget
