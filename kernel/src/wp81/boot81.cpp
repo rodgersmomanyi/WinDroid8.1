@@ -1497,7 +1497,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
             push_line("EPMAPPER / RPCSS LIVE", "PORT: \\RPC CONTROL\\EPMAPPER");
         }
 
-        if (!started_mobileui && (saw_epmapper || ticks_since_start >= 40)) {
+        if (!started_mobileui && (saw_epmapper || ticks_since_start >= 80)) {
             started_mobileui = true;
             ticks_since_mobileui = 0;
             push_line("LAUNCHING MOBILEUI.EXE", saw_epmapper ? "EPMAPPER READY" : "WARMUP TIMEOUT -> LAUNCHING");

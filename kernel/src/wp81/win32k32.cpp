@@ -265,6 +265,25 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 /*sp*/, Ar
             PN_INFO("[wp81-w32k] NtDCompositionCreateConnection(event=0x%08x) -> conn=0x%08x", h_event, h_conn);
             return st::SUCCESS;
         }
+        case 0x1022u: {  // NtDCompositionCreateDwmChannel(PHANDLE phChannel) -> NTSTATUS
+            handled = true;
+            const u32 out_ptr = r[0];
+            if (!is_writable32(out_ptr, 4)) {
+                return st::ACCESS_VIOLATION;
+            }
+            u32 h_chan = 0;
+            if (t_self) {
+                auto obj = std::make_shared<Generic>(ObjType::Composition);
+                obj->kind = "wp81_dcomp_chan";
+                h_chan = static_cast<u32>(handles().insert(std::move(obj), 0x1FFFFFu));
+            } else {
+                std::lock_guard<std::mutex> lk(s.mu);
+                h_chan = s.dcomp_next_synth++;
+            }
+            write_u32(out_ptr, h_chan);
+            PN_INFO("[wp81-w32k] NtDCompositionCreateDwmChannel -> chan=0x%08x", h_chan);
+            return st::SUCCESS;
+        }
         case 0x1026u: {  // NtDCompositionDestroyConnection(HANDLE hConnection) -> NTSTATUS
             handled = true;
             const u32 h_conn = r[0];
@@ -276,6 +295,12 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 /*sp*/, Ar
                 if (s.dcomp_conn == h_conn) s.dcomp_conn = 0;
             }
             PN_INFO("[wp81-w32k] NtDCompositionDestroyConnection(conn=0x%08x) -> 0", h_conn);
+            return st::SUCCESS;
+        }
+        case 0x102bu: {  // NtDCompositionGetConnectionBatch(HANDLE hConn, u32* pOut1, u32* ppBatch) -> NTSTATUS
+            handled = true;
+            if (r[1] && is_writable32(r[1], 4)) write_u32(r[1], 0u);
+            if (r[2] && is_writable32(r[2], 4)) write_u32(r[2], 0u);
             return st::SUCCESS;
         }
         case 0x10a9u: {  // D3DKMTSetProcessSchedulingPriorityClass(hProc, prio) -> NTSTATUS

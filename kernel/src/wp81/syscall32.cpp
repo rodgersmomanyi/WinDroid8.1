@@ -1843,12 +1843,125 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         return s;
     }
     if (std::strcmp(name, "NtQueryInformationToken") == 0) {
+        const u64 tok = expand_handle(arg32(r, sp, 0));
+        const u32 cls = arg32(r, sp, 1);
+        const u32 buf = arg32(r, sp, 2);
+        const u32 len = arg32(r, sp, 3);
+        const u32 ret_ptr = arg32(r, sp, 4);
+
+        // Pointer-bearing token classes: token.cpp writes 64-bit pointers / 16-byte SID_AND_ATTRIBUTES.
+        // Narrow to 32-bit pointers / 8-byte SID_AND_ATTRIBUTES32 and rebase pointers into `buf`.
+        const bool is_ptr_attr = (cls == 1 || cls == 25);  // TokenUser, TokenIntegrityLevel
+        const bool is_single_ptr = (cls == 4 || cls == 5 || cls == 6 || cls == 31);  // Owner, PrimaryGroup, DefaultDacl, AppContainerSid
+        const bool is_groups = (cls == 2 || cls == 11 || cls == 28 || cls == 30 || cls == 37);  // TOKEN_GROUPS*
+        if (is_ptr_attr || is_single_ptr || is_groups) {
+            std::vector<u8> tmp(4096);
+            u32 ret64 = 0;
+            NTSTATUS s = call_nt64(name, {
+                tok,
+                cls,
+                reinterpret_cast<u64>(tmp.data()),
+                static_cast<u64>(tmp.size()),
+                reinterpret_cast<u64>(&ret64),
+            });
+            if (s == st::BUFFER_TOO_SMALL && ret64 > tmp.size() && ret64 <= 0x100000u) {
+                tmp.assign(ret64, 0);
+                s = call_nt64(name, {
+                    tok,
+                    cls,
+                    reinterpret_cast<u64>(tmp.data()),
+                    static_cast<u64>(tmp.size()),
+                    reinterpret_cast<u64>(&ret64),
+                });
+            }
+            if (!nt_success(s)) return s;
+
+            const u64 base64 = reinterpret_cast<u64>(tmp.data());
+            auto rd_u64 = [&](u32 off) -> u64 {
+                u64 v = 0;
+                std::memcpy(&v, tmp.data() + off, 8);
+                return v;
+            };
+            auto rd_u32 = [&](u32 off) -> u32 {
+                u32 v = 0;
+                std::memcpy(&v, tmp.data() + off, 4);
+                return v;
+            };
+
+            if (is_ptr_attr) {
+                constexpr u32 kHdr64 = 16;
+                constexpr u32 kHdr32 = 8;
+                const u32 payload_len = (ret64 > kHdr64) ? (ret64 - kHdr64) : 0;
+                const u32 need32 = kHdr32 + payload_len;
+                if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, need32);
+                if (!buf || len < need32) return st::BUFFER_TOO_SMALL;
+                if (!is_writable_mem32(buf, need32)) return st::ACCESS_VIOLATION;
+                if (payload_len) {
+                    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf + kHdr32)),
+                                tmp.data() + kHdr64, payload_len);
+                }
+                const u64 ptr64 = rd_u64(0);
+                const u32 attr = rd_u32(8);
+                const u32 ptr32 = (ptr64 >= base64 + kHdr64 && ptr64 < base64 + ret64)
+                                      ? static_cast<u32>(buf + kHdr32 + (ptr64 - (base64 + kHdr64)))
+                                      : 0u;
+                write_u32(buf + 0, ptr32);
+                write_u32(buf + 4, attr);
+                return st::SUCCESS;
+            }
+            if (is_single_ptr) {
+                constexpr u32 kHdr64 = 8;
+                constexpr u32 kHdr32 = 4;
+                const u32 payload_len = (ret64 > kHdr64) ? (ret64 - kHdr64) : 0;
+                const u32 need32 = kHdr32 + payload_len;
+                if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, need32);
+                if (!buf || len < need32) return st::BUFFER_TOO_SMALL;
+                if (!is_writable_mem32(buf, need32)) return st::ACCESS_VIOLATION;
+                if (payload_len) {
+                    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf + kHdr32)),
+                                tmp.data() + kHdr64, payload_len);
+                }
+                const u64 ptr64 = rd_u64(0);
+                const u32 ptr32 = (ptr64 >= base64 + kHdr64 && ptr64 < base64 + ret64)
+                                      ? static_cast<u32>(buf + kHdr32 + (ptr64 - (base64 + kHdr64)))
+                                      : 0u;
+                write_u32(buf + 0, ptr32);
+                return st::SUCCESS;
+            }
+            // is_groups
+            if (ret64 < 8) return st::INFO_LENGTH_MISMATCH;
+            const u32 count = rd_u32(0);
+            if (count > 4096 || ret64 < 8u + 16u * count) return st::INFO_LENGTH_MISMATCH;
+            const u32 hdr64 = 8u + 16u * count;
+            const u32 hdr32 = 4u + 8u * count;
+            const u32 payload_len = ret64 - hdr64;
+            const u32 need32 = hdr32 + payload_len;
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, need32);
+            if (!buf || len < need32) return st::BUFFER_TOO_SMALL;
+            if (!is_writable_mem32(buf, need32)) return st::ACCESS_VIOLATION;
+            if (payload_len) {
+                std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf + hdr32)),
+                            tmp.data() + hdr64, payload_len);
+            }
+            write_u32(buf + 0, count);
+            for (u32 i = 0; i < count; ++i) {
+                const u64 ptr64 = rd_u64(8u + 16u * i);
+                const u32 attr = rd_u32(8u + 16u * i + 8u);
+                const u32 ptr32 = (ptr64 >= base64 + hdr64 && ptr64 < base64 + ret64)
+                                      ? static_cast<u32>(buf + hdr32 + (ptr64 - (base64 + hdr64)))
+                                      : 0u;
+                write_u32(buf + 4u + 8u * i, ptr32);
+                write_u32(buf + 4u + 8u * i + 4u, attr);
+            }
+            return st::SUCCESS;
+        }
+
         return call_nt64(name, {
-            expand_handle(arg32(r, sp, 0)),
-            arg32(r, sp, 1),
-            arg32(r, sp, 2),
-            arg32(r, sp, 3),
-            arg32(r, sp, 4),
+            tok,
+            cls,
+            buf,
+            len,
+            ret_ptr,
         });
     }
     if (std::strcmp(name, "NtDuplicateObject") == 0) {
