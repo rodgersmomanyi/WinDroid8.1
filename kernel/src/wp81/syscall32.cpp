@@ -420,6 +420,9 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     if (std::strcmp(name, "NtGetMUIRegistryInfo") == 0) {
         return st::OBJECT_NAME_NOT_FOUND;
     }
+    if (std::strcmp(name, "NtMapCMFModule") == 0) {
+        return st::NOT_SUPPORTED;
+    }
     if (std::strcmp(name, "NtQuerySystemEnvironmentValue") == 0 ||
         std::strcmp(name, "NtQuerySystemEnvironmentValueEx") == 0) {
         return 0xC0000100u;  // STATUS_VARIABLE_NOT_FOUND
@@ -540,11 +543,33 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         return st::SUCCESS;
     }
 
-    if (std::strcmp(name, "NtTerminateProcess") == 0 || std::strcmp(name, "NtTerminateThread") == 0) {
-        st.terminated = true;
-        st.exit_status = arg32(r, sp, 1);
-        PN_INFO("[wp81] %s(status=0x%08x)", name, st.exit_status);
-        return st::SUCCESS;
+    if (std::strcmp(name, "NtTerminateProcess") == 0) {
+        const u32 h = arg32(r, sp, 0);
+        const u32 status = arg32(r, sp, 1);
+        if (h == 0) {
+            // RtlExitUserProcess calls NtTerminateProcess(NULL, status) first, then (-1, status).
+            PN_INFO("[wp81] NtTerminateProcess(NULL, status=0x%08x) -> continuing to self-exit", status);
+            return st::SUCCESS;
+        }
+        if (h == 0xFFFFFFFFu) {
+            st.terminated = true;
+            st.process_terminated = true;
+            st.exit_status = status;
+            PN_INFO("[wp81] NtTerminateProcess(self, status=0x%08x)", status);
+            return st::SUCCESS;
+        }
+        return call_nt64(name, {expand_handle(h), status});
+    }
+    if (std::strcmp(name, "NtTerminateThread") == 0) {
+        const u32 h = arg32(r, sp, 0);
+        const u32 status = arg32(r, sp, 1);
+        if (h == 0 || h == 0xFFFFFFFEu) {
+            st.terminated = true;
+            st.exit_status = status;
+            PN_INFO("[wp81] NtTerminateThread(self, status=0x%08x)", status);
+            return st::SUCCESS;
+        }
+        return call_nt64(name, {expand_handle(h), status});
     }
 
     if (std::strcmp(name, "NtQuerySystemInformation") == 0) {
@@ -1780,7 +1805,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         if (cls == 0x0C || cls == 0x10 || cls == 0x12 || cls == 0x14) {
             if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 4);
             if (len < 4 || !is_writable_mem32(buf, 4)) return st::INFO_LENGTH_MISMATCH;
-            write_u32(buf, cls == 0x0C ? 1u : 0u);
+            write_u32(buf, (cls == 0x0C && wp81_live_threads() <= 1) ? 1u : 0u);
             return st::SUCCESS;
         }
         if (cls == 0x11) {

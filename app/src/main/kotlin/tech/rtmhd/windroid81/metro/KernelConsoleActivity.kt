@@ -184,6 +184,18 @@ class KernelConsoleActivity : Activity() {
     }
 
     private fun handleProbeIntent(i: Intent?) {
+        if (i?.getBooleanExtra("boot_test", false) == true) {
+            val timeoutSec = i.getIntExtra("timeout_sec", 25)
+            logBuf.setLength(0)
+            missingMap.clear()
+            logView.text = ""
+            missingView.text = "Missing NT 6.3 syscalls: none logged yet"
+            val kernel = binPath("libpocketnt.so")
+            val root = driveDir().absolutePath
+            appendLog("==> Boot-Test WP8.1 (timeout=${timeoutSec}s): $kernel --root $root -v --wp81-boot")
+            runBinary(listOf(kernel, "--root", root, "-v", "--wp81-boot"), timeoutSec)
+            return
+        }
         val rel = i?.getStringExtra("probe")?.trim()?.takeIf { it.isNotEmpty() } ?: return
         val timeoutSec = i.getIntExtra("timeout_sec", 12)
         logBuf.setLength(0)

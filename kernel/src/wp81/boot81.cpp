@@ -462,8 +462,11 @@ std::atomic<u32> g_rt_ldr_init{0};
 std::atomic<u32> g_rt_rtl_start{0};
 std::atomic<u32> g_rt_peb32{0};
 std::atomic<u32> g_next_wp81_tid{0x1004u};
+std::atomic<int> g_live_wp81_threads{1};
 
 }  // namespace
+
+int wp81_live_threads() { return g_live_wp81_threads.load(std::memory_order_acquire); }
 
 void set_runtime_entry_info(u32 ntdll_base, u32 ldr_init_thunk, u32 rtl_user_thread_start, u32 peb32) {
     g_rt_ntdll_base.store(ntdll_base, std::memory_order_relaxed);
@@ -538,6 +541,7 @@ NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserv
         std::fflush(stderr);
     }
 
+    g_live_wp81_threads.fetch_add(1, std::memory_order_acq_rel);
     std::thread([th, start_routine, start_param, ntdll_base, ldr_init, rtl_start, peb32, teb_addr, stack_top]() {
         t_self = th.get();
         Arm32State st{};
@@ -565,6 +569,7 @@ NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserv
             st.r[15] = start_routine | 1u;
         }
         run_arm32_loop(st, 0);
+        g_live_wp81_threads.fetch_sub(1, std::memory_order_acq_rel);
         {
             std::lock_guard lk(wait_mutex());
             th->exit_status = st.exit_status;
@@ -1046,9 +1051,109 @@ NTSTATUS spawn_wp81_child(u32 paccess, u32 taccess, u32 pflags, u32 tflags,
     return st::SUCCESS;
 }
 
-[[noreturn]] void boot_wp81_child(const std::string& root_dir, const BootSpec& spec) {
+bool spawn_wp81_direct(const std::u16string& nt_img, const std::u16string& cmdline, int* pid_out = nullptr) {
+    if (!g_zygote_ready.load(std::memory_order_acquire)) {
+        PN_INFO("[wp81-boot] zygote not ready for %s", narrow(nt_img).c_str());
+        return false;
+    }
+    ResolvedPath rp{};
+    if (!nt_success(resolve_nt_path(nt_img, rp)) || !rp.exists) {
+        PN_INFO("[wp81-boot] image not found: %s", narrow(nt_img).c_str());
+        return false;
+    }
+    ImageInfo img{};
+    int fd = ::open(rp.host.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        read_image_info(fd, img);
+        ::close(fd);
+    }
+    BootSpec spec{};
+    spec.child = true;
+    spec.image = nt_img;
+    spec.cmdline = cmdline.empty() ? nt_img : cmdline;
+    spec.cwd = u"C:\\Windows\\System32";
+    spec.token = system_token_state();
+    spec.parent_pid = process().pid;
+
+    int sv[2];
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
+        return false;
+    }
+    std::vector<int> fds = {0, 1, 2, sv[1]};
+    const int pid = spawn_child(fds);
+    ::close(sv[1]);
+    if (pid <= 0) {
+        ::close(sv[0]);
+        return false;
+    }
+    const int ctl = sv[0];
+    std::string data = encode_spec(spec);
+    const u32 len = static_cast<u32>(data.size());
+    data.insert(0, reinterpret_cast<const char*>(&len), sizeof(len));
+    bool ok = (::send(ctl, data.data(), data.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(data.size()));
+    ReadyMsg ready{};
+    size_t got = 0;
+    while (ok && got < sizeof(ready)) {
+        pollfd p{ctl, POLLIN, 0};
+        const int pr = ::poll(&p, 1, 30000);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) { ok = false; break; }
+        const ssize_t n = ::read(ctl, reinterpret_cast<char*>(&ready) + got, sizeof(ready) - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { ok = false; break; }
+        got += static_cast<size_t>(n);
+    }
+    if (!ok || ready.magic != ReadyMsg().magic) {
+        kill_at_boundary(pid);
+        ::close(ctl);
+        PN_INFO("[wp81-boot] child %d for %s failed startup handshake", pid, narrow(nt_img).c_str());
+        return false;
+    }
+    auto proc = std::make_shared<Process>();
+    proc->remote = true;
+    proc->host_pid = pid;
+    proc->pid = static_cast<u64>(pid) * 8;
+    proc->peb = ready.peb;
+    proc->params = ready.params;
+    proc->peb32 = ready.peb;
+    proc->params32 = ready.params;
+    proc->main_tid = ready.tid;
+    proc->image_path = nt_img;
+    proc->command_line = spec.cmdline;
+    proc->ctl = ctl;
+    proc->image = image_information(img);
+    proc->image.TransferAddress = img.image_base + img.entry_rva;
+    ke::adopt_process(proc->pid, proc);
+
+    auto th = std::make_shared<Thread>();
+    th->tid = ready.tid;
+    th->remote = proc;
+
+    std::thread(reap_wp81_child, proc, th).detach();
+    let_go_wp81(*proc);
+    if (pid_out) *pid_out = pid;
+    PN_INFO("[wp81-boot] spawned %s (host_pid=%d win_pid=%llu)",
+            basename_narrow(nt_img).c_str(), pid, static_cast<unsigned long long>(proc->pid));
+    return true;
+}
+
+[[noreturn]] void boot_wp81_child(const std::string& root_dir, const BootSpec& spec,
+                                  const std::vector<std::string>& kernel_args) {
     set_active(true);
+    clear_stop();
     install_crash_handler();
+    {
+        struct sigaction sa{};
+        sa.sa_handler = [](int) { request_stop(); };
+        sa.sa_flags = 0;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGTERM, &sa, nullptr);
+    }
+    // CRITICAL: fork grandchild zygote BEFORE init_pocketnt_for_wp81 or any thread creation.
+    if (!kernel_args.empty()) {
+        spawn_init(kernel_args);
+        g_zygote_ready.store(true, std::memory_order_release);
+    }
     init_pocketnt_for_wp81(root_dir, spec.parent_pid, spec.token, false);
     install_inherited_wp81(spec);
 
@@ -1060,7 +1165,7 @@ NTSTATUS spawn_wp81_child(u32 paccess, u32 taccess, u32 pflags, u32 tflags,
     }
     const u32 build = info.build ? info.build : kDefaultBuild;
     setup_wp81_kusd(build);
-    init_wp81_csr(build, false);
+    init_wp81_csr(build, true);
 
     u32 ntdll_base = 0;
     u64 ldr_init_thunk = 0;
@@ -1155,8 +1260,18 @@ NTSTATUS spawn_wp81_child(u32 paccess, u32 taccess, u32 pflags, u32 tflags,
         st.r[15] = (exe_base + exe_img.entry_rva) | 1u;
     }
 
-    PN_INFO("[wp81-child] entering %s (pid=%d entry=0x%08x)", basename_narrow(nt_img).c_str(), getpid(), exe_base + exe_img.entry_rva);
+    PN_INFO("[wp81-child] starting %s (pid=%d entry=0x%08x)", basename_narrow(nt_img).c_str(), getpid(), exe_base + exe_img.entry_rva);
     const int rc = run_arm32_loop(st, 0);
+    if (rc == 0 && !st.process_terminated && !stop_requested()) {
+        const int rem = g_live_wp81_threads.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (rem > 0) {
+            PN_INFO("[wp81-child] %s main thread exited; waiting for %d worker thread(s)",
+                    basename_narrow(nt_img).c_str(), rem);
+            while (g_live_wp81_threads.load(std::memory_order_acquire) > 0 && !stop_requested()) {
+                ::usleep(50'000);
+            }
+        }
+    }
     dump_syscall32_summary();
     child_report_exit(st.exit_status);
     ke::detach(st.exit_status);
@@ -1256,6 +1371,15 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
             pe_path.c_str(), exe_base + exe_img.entry_rva, static_cast<u32>(ldr_init_thunk),
             kNtMajorWp81, kNtMinorWp81, build);
     const int rc = run_arm32_loop(st, 50000);
+    if (rc == 0 && !st.process_terminated && !stop_requested()) {
+        const int rem = g_live_wp81_threads.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (rem > 0) {
+            PN_INFO("[wp81] main thread exited; waiting for %d worker thread(s)", rem);
+            while (g_live_wp81_threads.load(std::memory_order_acquire) > 0 && !stop_requested()) {
+                ::usleep(50'000);
+            }
+        }
+    }
     dump_syscall32_summary();
     std::fflush(stdout);
     std::fflush(stderr);
@@ -1266,7 +1390,15 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
                             const std::string& session_socket,
                             const std::vector<std::string>& kernel_args) {
     set_active(true);
+    clear_stop();
     install_crash_handler();
+    {
+        struct sigaction sa{};
+        sa.sa_handler = [](int) { request_stop(); };
+        sa.sa_flags = 0;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGTERM, &sa, nullptr);
+    }
 
     // CRITICAL: initialize the local shared session and fork the zygote BEFORE starting
     // BootDisplay or any background threads!
@@ -1327,116 +1459,81 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
 
     const u32 build = info.build ? info.build : kDefaultBuild;
     setup_wp81_kusd(build);
-    init_wp81_csr(build, false);
+    init_wp81_csr(build, true);
 
-    int stubs = 0;
-    u32 ntdll_base = 0;
-    u64 ldr_init_thunk = 0;
-    u64 rtl_user_thread_start = 0;
-    if (!info.ntdll_path.empty()) {
-        ImageInfo ntdll_img{};
-        if (nt_success(map_pe32_armnt(info.ntdll_path, ntdll_base, ntdll_img))) {
-            stubs = bind_syscalls_arm32(ntdll_base, "ntdll.dll");
-            ldr_init_thunk = pe_export(ntdll_base, "LdrInitializeThunk");
-            rtl_user_thread_start = pe_export(ntdll_base, "RtlUserThreadStart");
-            char buf[128];
-            std::snprintf(buf, sizeof(buf), "NTDLL: 0x%08X STUBS=%d LDR=%08X", ntdll_base, stubs, static_cast<u32>(ldr_init_thunk));
-            push_line("NTDLL LOADED", buf);
+    auto has_port = [](const char16_t* name) -> bool {
+        ke::Guard g;
+        return ke::find_name(name) != nullptr;
+    };
+
+    push_line("WP8.1 SESSION BOOT", "LAUNCHING WININIT.EXE");
+    int wininit_pid = 0;
+    spawn_wp81_direct(u"\\??\\C:\\Windows\\System32\\wininit.exe", u"wininit.exe", &wininit_pid);
+    if (wininit_pid > 0) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "WININIT.EXE PID=%d", wininit_pid);
+        push_line("WININIT.EXE LIVE", buf);
+    }
+
+    bool saw_shutdown = false;
+    bool saw_lsa = false;
+    bool saw_epmapper = false;
+    bool started_mobileui = false;
+    bool started_starthost = false;
+    int ticks_since_start = 0;
+    int ticks_since_mobileui = 0;
+
+    while (!fb.shutdown_requested() && !stop_requested()) {
+        ::usleep(250'000);
+        ++ticks_since_start;
+
+        if (!saw_shutdown && has_port(u"\\RPC Control\\WindowsShutdown")) {
+            saw_shutdown = true;
+            push_line("WININIT.EXE READY", "PORT: \\RPC CONTROL\\WINDOWSSHUTDOWN");
+        }
+        if (!saw_lsa && has_port(u"\\RPC Control\\lsapolicylookup")) {
+            saw_lsa = true;
+            push_line("LSASS.EXE LIVE", "PORT: \\RPC CONTROL\\LSAPOLICYLOOKUP");
+        }
+        if (!saw_epmapper && has_port(u"\\RPC Control\\epmapper")) {
+            saw_epmapper = true;
+            push_line("EPMAPPER / RPCSS LIVE", "PORT: \\RPC CONTROL\\EPMAPPER");
+        }
+
+        if (!started_mobileui && (saw_epmapper || ticks_since_start >= 40)) {
+            started_mobileui = true;
+            ticks_since_mobileui = 0;
+            push_line("LAUNCHING MOBILEUI.EXE", saw_epmapper ? "EPMAPPER READY" : "WARMUP TIMEOUT -> LAUNCHING");
+            int mp = 0;
+            spawn_wp81_direct(u"\\??\\C:\\Windows\\System32\\MobileUI.exe", u"MobileUI.exe", &mp);
+            if (mp > 0) {
+                char buf[96];
+                std::snprintf(buf, sizeof(buf), "MOBILEUI.EXE PID=%d", mp);
+                push_line("MOBILEUI.EXE LIVE", buf);
+            }
+        }
+        if (started_mobileui && !started_starthost) {
+            ++ticks_since_mobileui;
+            if (ticks_since_mobileui >= 12) {
+                started_starthost = true;
+                push_line("LAUNCHING STARTHOST.EXE", "PROGRAMS\\START\\STARTHOST.EXE");
+                int sp = 0;
+                spawn_wp81_direct(u"\\??\\C:\\PROGRAMS\\START\\starthost.exe", u"starthost.exe", &sp);
+                if (sp > 0) {
+                    char buf[96];
+                    std::snprintf(buf, sizeof(buf), "STARTHOST.EXE PID=%d", sp);
+                    push_line("STARTHOST.EXE LIVE", buf);
+                }
+            }
         }
     }
 
-    const std::string smss_path = find_sys32_file_icase(root_dir, "smss.exe");
-    if (smss_path.empty()) {
-        push_line("SMSS.EXE MISSING", "CHECK MAINOS WINDOWS/SYSTEM32");
-        clear_hook();
-        if (has_fb) fb.wait_until_shutdown();
-        _exit(11);
-    }
-
-    u32 smss_base = 0;
-    ImageInfo smss_img{};
-    NTSTATUS s = map_pe32_armnt(smss_path, smss_base, smss_img);
-    if (!nt_success(s)) {
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), "SMSS MAP FAILED: 0x%08X", s);
-        push_line("BOOT FAILED", buf);
-        clear_hook();
-        if (has_fb) fb.wait_until_shutdown();
-        _exit(12);
-    }
-
-    u32 peb32 = 0, teb32 = 0, stack_top = 0;
-    s = setup_peb_teb_32(smss_base, smss_img, build,
-                         u"\\SystemRoot\\System32\\smss.exe",
-                         u"smss.exe",
-                         peb32, teb32, stack_top, root_dir);
-    if (!nt_success(s)) {
-        char buf[96];
-        std::snprintf(buf, sizeof(buf), "PEB32/TEB32 FAILED: 0x%08X", s);
-        push_line("BOOT FAILED", buf);
-        clear_hook();
-        if (has_fb) fb.wait_until_shutdown();
-        _exit(13);
-    }
-    process().peb = peb32;
-    process().peb32 = peb32;
-    process().image_base = smss_base;
-    process().image_path = u"\\??\\C:\\Windows\\System32\\smss.exe";
-    process().command_line = u"smss.exe";
-    if (t_self) t_self->teb = teb32;
-    set_runtime_entry_info(ntdll_base, static_cast<u32>(ldr_init_thunk), static_cast<u32>(rtl_user_thread_start), peb32);
-    ke::start();
-
-    Arm32State st{};
-    st.tpidrurw = teb32;
-    st.peb32 = peb32;
-    st.teb32 = teb32;
-
-    if (ldr_init_thunk && rtl_user_thread_start) {
-        const u32 ctx_addr = (stack_top - 0x200u) & ~7u;
-        auto* ctx = reinterpret_cast<u32*>(static_cast<uintptr_t>(ctx_addr));
-        std::memset(ctx, 0, 0x1A0u);
-        ctx[0] = 0x00200007u;                                          // CONTEXT_ARM | CONTROL | INTEGER | FLOATING_POINT
-        ctx[1] = (smss_base + smss_img.entry_rva) | 1u;                // R0 = smss entry
-        ctx[2] = peb32;                                                // R1 = PEB32
-        ctx[14] = stack_top;                                           // Sp
-        ctx[16] = static_cast<u32>(rtl_user_thread_start) | 1u;        // Pc = RtlUserThreadStart
-        ctx[17] = 0x30u;                                               // Cpsr = USR | Thumb
-        st.r[0] = ctx_addr;
-        st.r[1] = ntdll_base;
-        st.r[2] = 0;
-        st.r[13] = ctx_addr;
-        st.r[15] = static_cast<u32>(ldr_init_thunk) | 1u;
-        char start_buf[128];
-        std::snprintf(start_buf, sizeof(start_buf), "LDR=%08X RTS=%08X SMSS=%08X",
-                      static_cast<u32>(ldr_init_thunk), static_cast<u32>(rtl_user_thread_start), smss_base);
-        push_line("RUNNING LDRINITIALIZETHUNK -> SMSS", start_buf);
-    } else {
-        st.r[0] = peb32;
-        st.r[13] = stack_top;
-        st.r[15] = (smss_base + smss_img.entry_rva) | 1u;
-        char start_buf[96];
-        std::snprintf(start_buf, sizeof(start_buf), "SMSS: 0x%08X PEB32: 0x%08X", smss_base, peb32);
-        push_line("RUNNING SMSS.EXE (ARM32)", start_buf);
-    }
-
-    const int rc = run_arm32_loop(st, 50000);
-    dump_syscall32_summary();
-
-    char res_buf[96];
-    std::snprintf(res_buf, sizeof(res_buf), "RC=%d SYSCALLS=%llu MISSING=%u",
-                  rc, static_cast<unsigned long long>(st.syscalls), missing_syscall32_count());
-    push_line(rc == 0 ? "SMSS EXITED" : "BRING-UP PAUSED", res_buf);
-    if (!st.fault_reason.empty()) {
-        char fbuf[96];
-        std::snprintf(fbuf, sizeof(fbuf), "FAULT: %s AT 0x%08X", st.fault_reason.c_str(), st.fault_addr);
-        push_line("BRING-UP PAUSED", fbuf);
-    }
-    push_line(rc == 0 ? "SMSS EXITED" : "BRING-UP PAUSED", "OPEN SETTINGS FOR KERNEL LOG");
-
+    push_line("WP8.1 SESSION STOPPING", "SHUTDOWN REQUESTED");
     clear_hook();
     if (has_fb) fb.wait_until_shutdown();
-    _exit(rc);
+    std::fflush(stdout);
+    std::fflush(stderr);
+    _exit(0);
 }
 
 }  // namespace pn::wp81

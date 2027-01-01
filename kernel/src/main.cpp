@@ -157,7 +157,16 @@ int main(int argc, char** argv) {
         return wp81::probe_pe(root, wp81_probe, probe_args);
     }
     if (child && (wp81_mode || wp81::detect_root(root).is_wp81)) {
-        wp81::boot_wp81_child(root, spec);
+        for (size_t k = 0; k + 1 < kernel_args.size(); ++k)
+            if (kernel_args[k] == "--root") kernel_args[k + 1] = root;
+        if (std::find(kernel_args.begin(), kernel_args.end(), "--root") == kernel_args.end()) {
+            kernel_args.push_back("--root");
+            kernel_args.push_back(root);
+        }
+        if (std::find(kernel_args.begin(), kernel_args.end(), "--wp81") == kernel_args.end()) {
+            kernel_args.push_back("--wp81");
+        }
+        wp81::boot_wp81_child(root, spec, kernel_args);
     }
     if (wp81_boot || wp81_mode || wp81::detect_root(root).is_wp81) {
         for (size_t k = 0; k + 1 < kernel_args.size(); ++k)

@@ -207,6 +207,7 @@ struct Arm32State {
     u32 lr_at_syscall = 0;
     bool context_replaced = false;
     bool terminated = false;
+    bool process_terminated = false;
     u32 exit_status = 0;
     u64 syscalls = 0;
     u64 faults = 0;
@@ -262,6 +263,7 @@ NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
 // ---- Entry points, threading & multi-process (boot81.cpp) -------------------------------------
 
 void set_runtime_entry_info(u32 ntdll_base, u32 ldr_init_thunk, u32 rtl_user_thread_start, u32 peb32);
+int wp81_live_threads();
 NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserve, u32 create_flags, u64* handle_out);
 NTSTATUS spawn_wp81_child(u32 paccess, u32 taccess, u32 pflags, u32 tflags,
                           u32 pp_addr, u32 ci_addr, u32 al_addr,
@@ -272,6 +274,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
 [[noreturn]] void boot_wp81(const std::string& root_dir, const BootSpec& spec,
                             const std::string& session_socket = {},
                             const std::vector<std::string>& kernel_args = {});
-[[noreturn]] void boot_wp81_child(const std::string& root_dir, const BootSpec& spec);
+[[noreturn]] void boot_wp81_child(const std::string& root_dir, const BootSpec& spec,
+                                  const std::vector<std::string>& kernel_args = {});
 
 }  // namespace pn::wp81

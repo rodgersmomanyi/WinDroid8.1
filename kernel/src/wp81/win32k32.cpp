@@ -56,6 +56,7 @@ struct Win32k32State {
     u32 disp_info32 = 0;
     u32 dpi_awareness = 0;
     u32 compositor_port = 0;
+    u32 session_port = 0;
 };
 
 Win32k32State& state() {
@@ -215,6 +216,26 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 /*sp*/, Ar
             PN_INFO("[wp81-w32k] NtGdiOpenDCW -> hdc=0x%08x", hdc);
             return hdc;
         }
+        case 0x1014u: {  // NtUserEnumDisplaySettings(pustrDev, iModeNum, lpDevMode, dwFlags) -> NTSTATUS
+            handled = true;
+            const u32 mode_num = r[1];
+            const u32 dm = r[2];
+            if (mode_num != 0xFFFFFFFFu && mode_num != 0xFFFFFFFEu && mode_num != 0u) {
+                return 0xC0000001u;  // STATUS_UNSUCCESSFUL: end of mode enumeration
+            }
+            if (!is_writable32(dm, 0xDCu)) {
+                return st::ACCESS_VIOLATION;
+            }
+            write_u16(dm + 0x44u, 0xDCu);          // dmSize = 220
+            write_u32(dm + 0x48u, 0x005C0080u);    // DM_DISPLAYORIENTATION | DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY
+            write_u32(dm + 0x54u, 0u);             // dmDisplayOrientation = 0
+            write_u32(dm + 0xA8u, 32u);            // dmBitsPerPel
+            write_u32(dm + 0xACu, static_cast<u32>(kScreenW));  // dmPelsWidth
+            write_u32(dm + 0xB0u, static_cast<u32>(kScreenH));  // dmPelsHeight
+            write_u32(dm + 0xB4u, 0u);             // dmDisplayFlags
+            write_u32(dm + 0xB8u, 60u);            // dmDisplayFrequency
+            return st::SUCCESS;
+        }
         case 0x10a9u: {  // D3DKMTSetProcessSchedulingPriorityClass(hProc, prio) -> NTSTATUS
             handled = true;
             PN_INFO("[wp81-w32k] D3DKMTSetProcessSchedulingPriorityClass(proc=0x%08x prio=%u) -> 0", r[0], r[1]);
@@ -298,6 +319,13 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 /*sp*/, Ar
             handled = true;
             PN_INFO("[wp81-w32k] SetNavigationServiceSid(sid=0x%08x) -> 0", r[0]);
             return st::SUCCESS;
+        }
+        case 0x10efu: {  // RegisterSessionPort(HANDLE) -> BOOL
+            handled = true;
+            std::lock_guard<std::mutex> lk(s.mu);
+            s.session_port = r[0];
+            PN_INFO("[wp81-w32k] RegisterSessionPort(port=0x%08x) -> 1", r[0]);
+            return 1u;
         }
         case 0x10f1u: {  // SetProcessDpiAwarenessInternal kernel call -> BOOL
             handled = true;
