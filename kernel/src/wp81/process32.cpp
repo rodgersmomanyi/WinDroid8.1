@@ -24,6 +24,7 @@
 #include "../ke.hpp"
 #include "../log.hpp"
 #include "../object.hpp"
+#include "../thread.hpp"
 #include "../vm.hpp"
 
 namespace pn::wp81 {
@@ -391,6 +392,13 @@ void init_wp81_csr(u32 build, bool with_api_port_standin) {
         // Empty INIFILE_MAPPING pointer table (32-bit).
         const u32 ini = alloc(0x20u, 16u);
         put32(base + 0x130u, kCsrServerBase32 + ini);
+        put32(base + 0x180u, kCsrServerBase32 + ini);
+        // NT 6.3 32-bit BASE_STATIC_SERVER_DATA tail verified in Lumia 930 kernelbase.dll!BaseDllInitialize:
+        // self-pointer at +0x930 is subtracted during client pointer relocation.
+        put32(base + 0x920u, 0xFFFFFFFFu);  // TermsrvClientTimeZoneId
+        ustr32(base + 0x928u, u"\\Sessions\\0\\AppContainerNamedObjects");
+        put32(base + 0x930u, kCsrServerBase32 + base);
+        ustr32(base + 0x934u, u"\\BaseNamedObjects");  // UserObjectsDirectory
         put32(table + 4u, kCsrServerBase32 + base);
 
         g_csr_section = sec;
@@ -569,8 +577,8 @@ NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
     teb->StackBase = stack_base + stack_size;
     teb->StackLimit = stack_base;
     teb->Self = teb_addr;
-    const u32 pid32 = static_cast<u32>(getpid());
-    const u32 tid32 = static_cast<u32>(gettid());
+    const u32 pid32 = static_cast<u32>(process().pid ? process().pid : static_cast<u64>(getpid()) * 8u);
+    const u32 tid32 = static_cast<u32>(t_self && t_self->tid ? t_self->tid : static_cast<u64>(gettid()) * 8u + 4u);
     teb->ClientId.UniqueProcess = pid32;
     teb->ClientId.UniqueThread = tid32;
     teb->ProcessEnvironmentBlock = peb_addr;

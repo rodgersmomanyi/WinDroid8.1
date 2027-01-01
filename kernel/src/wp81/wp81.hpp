@@ -231,6 +231,9 @@ void notify_boot_status(const char* headline, const char* line);
 // Executes Thumb-2/ARM32 code starting at st.r[15] until termination or unrecoverable fault.
 // Returns 0 on clean termination, non-zero on fault.
 int run_arm32_loop(Arm32State& st, u64 max_syscalls = 0);
+void request_stop();
+void clear_stop();
+bool stop_requested();
 
 // ---- Process & PE32 ARMNT loader (process32.cpp) ----------------------------------------------
 

@@ -489,7 +489,7 @@ NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserv
     if (!nt_success(s)) return s;
     const u32 stack_top = (stack_base + stack_sz - 0x100u) & ~7u;
 
-    const u32 pid32 = static_cast<u32>(getpid());
+    const u32 pid32 = static_cast<u32>(process().pid ? process().pid : static_cast<u64>(getpid()) * 8u);
     const u32 tid32 = g_next_wp81_tid.fetch_add(4, std::memory_order_relaxed);
 
     auto put_u32 = [](u32 addr, u32 v) {
@@ -1140,7 +1140,15 @@ NTSTATUS spawn_wp81_child(u32 paccess, u32 taccess, u32 pflags, u32 tflags,
 
 int probe_pe(const std::string& root_dir, const std::string& pe_path, const std::vector<std::string>& args) {
     set_active(true);
+    clear_stop();
     install_crash_handler();
+    {
+        struct sigaction sa{};
+        sa.sa_handler = [](int) { request_stop(); };
+        sa.sa_flags = 0;  // No SA_RESTART so blocking syscalls wake with EINTR on timeout SIGTERM.
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGTERM, &sa, nullptr);
+    }
     init_pocketnt_for_wp81(root_dir, 0, 0, false);
     RootInfo info = detect_root(root_dir);
     const u32 build = info.build ? info.build : kDefaultBuild;

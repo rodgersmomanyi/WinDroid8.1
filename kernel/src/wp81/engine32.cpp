@@ -28,6 +28,7 @@ namespace {
 constexpr size_t kWp81CodeCache = 64u << 20;
 Dynarmic::ExclusiveMonitor g_exclusive_monitor{64};
 std::atomic<u32> g_next_cpu_id{0};
+std::atomic<bool> g_stop_requested{false};
 
 struct Cp15Wp81 final : jit::Coprocessor {
     using CR = jit::CoprocReg;
@@ -248,6 +249,10 @@ void dump_regs(const Arm32State& st) {
 
 }  // namespace
 
+void request_stop() { g_stop_requested.store(true, std::memory_order_relaxed); }
+void clear_stop() { g_stop_requested.store(false, std::memory_order_relaxed); }
+bool stop_requested() { return g_stop_requested.load(std::memory_order_relaxed); }
+
 int run_arm32_loop(Arm32State& st, u64 max_syscalls) {
     Memory32 mem{};
     mem.st = &st;
@@ -285,7 +290,7 @@ int run_arm32_loop(Arm32State& st, u64 max_syscalls) {
     cpu.SetFpscr(st.fpscr);
     cpu.ClearExclusiveState();
 
-    while (!st.terminated && !mem.faulted) {
+    while (!st.terminated && !mem.faulted && !stop_requested()) {
         mem.svc_pending = false;
         mem.udf_syscall = false;
         set_last_guest_pc(cpu.Regs()[15]);

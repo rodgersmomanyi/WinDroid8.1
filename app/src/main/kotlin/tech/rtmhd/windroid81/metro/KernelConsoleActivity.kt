@@ -21,9 +21,12 @@ import android.widget.Toast
 import org.json.JSONObject
 import run.w10m.app.MainActivity
 import java.io.BufferedReader
+import java.io.BufferedWriter
 import java.io.File
+import java.io.FileWriter
 import java.io.InputStreamReader
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Windows Phone 8.1 ARM32 NT 6.3 Kernel Bring-Up Console.
@@ -115,6 +118,15 @@ class KernelConsoleActivity : Activity() {
             topMargin = Wp81Theme.dp(this@KernelConsoleActivity, 4)
         })
 
+        val rowProbe2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        rowProbe2.addView(actionBtn("LSASS", 0xFF4A148C.toInt()) { probeRelPath("Windows/System32/lsass.exe", 10) })
+        rowProbe2.addView(actionBtn("SERVICES", 0xFF4A148C.toInt()) { probeRelPath("Windows/System32/services.exe", 10) })
+        rowProbe2.addView(actionBtn("MobileUI", 0xFF00695C.toInt()) { probeRelPath("Windows/System32/MobileUI.exe", 10) })
+        rowProbe2.addView(actionBtn("StartHost", 0xFF00695C.toInt()) { probeRelPath("PROGRAMS/START/starthost.exe", 10) })
+        root.addView(rowProbe2, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = Wp81Theme.dp(this@KernelConsoleActivity, 4)
+        })
+
         missingView = TextView(this).apply {
             text = "Missing NT 6.3 syscalls: none logged yet"
             setTextColor(0xFFF0A30A.toInt())
@@ -162,6 +174,23 @@ class KernelConsoleActivity : Activity() {
 
         Wp81Theme.applyInsets(root, 14, 10, 14, 10)
         setContentView(root)
+        handleProbeIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleProbeIntent(intent)
+    }
+
+    private fun handleProbeIntent(i: Intent?) {
+        val rel = i?.getStringExtra("probe")?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val timeoutSec = i.getIntExtra("timeout_sec", 12)
+        logBuf.setLength(0)
+        missingMap.clear()
+        logView.text = ""
+        missingView.text = "Missing NT 6.3 syscalls: none logged yet"
+        probeRelPath(rel, timeoutSec)
     }
 
     private fun actionBtn(label: String, color: Int, onClick: () -> Unit): Button = Button(this).apply {
@@ -211,23 +240,60 @@ class KernelConsoleActivity : Activity() {
         }
     }
 
-    private fun runBinary(args: List<String>, onDone: (Int, String) -> Unit = { _, _ -> }) {
+    private fun resolveRelPath(rel: String): File? {
+        var cur = driveDir()
+        for (seg in rel.replace('\\', '/').split('/').filter { it.isNotEmpty() }) {
+            cur = childIgnoreCase(cur, seg) ?: return null
+        }
+        return cur.takeIf { it.isFile }
+    }
+
+    private fun runBinary(args: List<String>, timeoutSec: Int = 0, onDone: (Int, String) -> Unit = { _, _ -> }) {
         pool.execute {
             val out = StringBuilder()
+            val logFile = runCatching {
+                val dir = getExternalFilesDir(null) ?: filesDir
+                dir.mkdirs()
+                File(dir, "probe_last.log")
+            }.getOrNull()
+            val writer = runCatching { logFile?.let { BufferedWriter(FileWriter(it, false)) } }.getOrNull()
+            val done = AtomicBoolean(false)
             val code = runCatching {
                 val pb = ProcessBuilder(args).redirectErrorStream(true)
                 val p = pb.start()
+                if (timeoutSec > 0) {
+                    Thread {
+                        runCatching { Thread.sleep(timeoutSec * 1000L) }
+                        if (!done.get() && p.isAlive) {
+                            val msg = "[probe-timeout] stopped after ${timeoutSec}s"
+                            appendLog(msg)
+                            runCatching { writer?.write(msg); writer?.newLine(); writer?.flush() }
+                            p.destroy()
+                            runCatching { Thread.sleep(2000L) }
+                            if (p.isAlive) p.destroyForcibly()
+                        }
+                    }.apply { isDaemon = true; start() }
+                }
                 BufferedReader(InputStreamReader(p.inputStream)).use { br ->
                     while (true) {
                         val line = br.readLine() ?: break
                         out.append(line).append('\n')
+                        runCatching { writer?.write(line); writer?.newLine(); writer?.flush() }
                         appendLog(line)
                     }
                 }
                 p.waitFor()
             }.getOrElse { e ->
-                appendLog("ERROR: ${e.message}")
+                val msg = "ERROR: ${e.message}"
+                runCatching { writer?.write(msg); writer?.newLine(); writer?.flush() }
+                appendLog(msg)
                 -1
+            } finally {
+                done.set(true)
+                runCatching { writer?.flush(); writer?.close() }
+            }
+            runCatching {
+                logFile?.appendText("[probe-done] exit=$code\n")
             }
             runOnUiThread {
                 statusView.text = detectDriveSummary()
@@ -266,18 +332,22 @@ class KernelConsoleActivity : Activity() {
         runBinary(listOf(kernel, "--root", root, "--wp81-boot"))
     }
 
-    private fun probeSystemExe(name: String) {
-        val root = driveDir()
-        val windows = childIgnoreCase(root, "Windows")
-        val sys32 = windows?.let { childIgnoreCase(it, "System32") }
-        val exe = sys32?.let { childIgnoreCase(it, name) }
+    private fun probeSystemExe(name: String) = probeRelPath("Windows/System32/$name", 10)
+
+    private fun probeRelPath(rel: String, timeoutSec: Int) {
+        val exe = resolveRelPath(rel)
         if (exe == null) {
-            appendLog("ERROR: $name was not found in ${root.absolutePath}/Windows/System32")
+            appendLog("ERROR: $rel was not found in ${driveDir().absolutePath}")
+            runCatching {
+                val dir = getExternalFilesDir(null) ?: filesDir
+                dir.mkdirs()
+                File(dir, "probe_last.log").writeText("ERROR: $rel not found\n[probe-done] exit=-2\n")
+            }
             return
         }
         val kernel = binPath("libpocketnt.so")
-        appendLog("==> Probing WP8.1 $name with verbose syscall and object-name logging")
-        runBinary(listOf(kernel, "--root", root.absolutePath, "-v", "--wp81-probe", exe.absolutePath))
+        appendLog("==> Probing WP8.1 $rel (timeout=${timeoutSec}s)")
+        runBinary(listOf(kernel, "--root", driveDir().absolutePath, "-v", "--wp81-probe", exe.absolutePath), timeoutSec)
     }
 
     private fun pickFile(req: Int) {
