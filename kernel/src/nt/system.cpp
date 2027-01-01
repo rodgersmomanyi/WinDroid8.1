@@ -15,6 +15,7 @@
 #include "../timezone.hpp"
 #include "../vm.hpp"
 #include "../wow/wow.hpp"
+#include "../wp81/wp81.hpp"
 #include "../win32k/host.hpp"
 #include "../win32k/session.hpp"
 #include "security.hpp"
@@ -148,13 +149,13 @@ static NTSTATUS system_info(u32 cls, u64 buf, u32 len, u32* ret) {
     switch (cls) {
         case 0x00:    // SystemBasicInformation
         case 0x3E:    // SystemEmulationBasicInformation
-            return put_fixed(buf, len, ret, basic_info(cls == 0x3E && wow::active()));
+            return put_fixed(buf, len, ret, basic_info(cls == 0x3E && (wow::active() || wp81::active())));
         case 0x01:    // SystemProcessorInformation
         case 0x3F: {  // SystemEmulationProcessorInformation
             struct {
                 u16 Architecture, Level, Revision, MaximumProcessors;
                 u32 FeatureBits;
-            } p{static_cast<u16>(cls == 0x3F && wow::active() ? 5 : 12), 0x0D, 0x0001, static_cast<u16>(g_config.cpus), 0};
+            } p{static_cast<u16>(cls == 0x3F && (wow::active() || wp81::active()) ? 5 : 12), 0x0D, 0x0001, static_cast<u16>(g_config.cpus), 0};
             return put_fixed(buf, len, ret, p);
         }
         case 0x02: {  // SystemPerformanceInformation: zeros with plausible memory counts

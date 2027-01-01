@@ -2388,6 +2388,26 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             const u64 port = expand_handle(read_u32(def32 + 0x04));
             const u32 msg_flags = read_u32(def32 + 0x08) | 0x80000000u;  // kFrom32
             const u32 flags = read_u32(def32 + 0x0C);
+            if (g_verbose >= 1 && (flags & 1u) && msg && is_valid_mem32(static_cast<u32>(msg), 0x18)) {
+                static std::atomic<u32> s_wf_def_logs{0};
+                if (s_wf_def_logs.fetch_add(1, std::memory_order_relaxed) < 20) {
+                    const u32 m32 = static_cast<u32>(msg);
+                    u16 dlen = 0, type = 0;
+                    std::memcpy(&dlen, reinterpret_cast<const void*>(static_cast<uintptr_t>(m32 + 0)), 2);
+                    std::memcpy(&type, reinterpret_cast<const void*>(static_cast<uintptr_t>(m32 + 4)), 2);
+                    const u32 mid = read_u32(m32 + 16);
+                    const u32 nwords = std::min<u32>(12, dlen / 4);
+                    char words[160]{};
+                    size_t pos = 0;
+                    for (u32 i = 0; i < nwords && is_valid_mem32(m32 + 0x18 + i * 4, 4) && pos + 10 < sizeof(words); ++i) {
+                        pos += static_cast<size_t>(std::snprintf(words + pos, sizeof(words) - pos, "%s%08x",
+                                                                 i ? " " : "", read_u32(m32 + 0x18 + i * 4)));
+                    }
+                    std::fprintf(stderr, "<%d> [wp81-wf-def] port=0x%x flags=0x%x dlen=%u type=0x%x id=%u words=%s\n",
+                                 static_cast<int>(getpid()), static_cast<u32>(port), msg_flags, dlen, type, mid, words);
+                    std::fflush(stderr);
+                }
+            }
             std::memcpy(def64 + 0x00, &msg, 8);
             std::memcpy(def64 + 0x08, &port, 8);
             std::memcpy(def64 + 0x10, &msg_flags, 4);
@@ -2867,6 +2887,25 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             arg32(r, sp, 7),
         });
         if (len_ptr32 && is_writable_mem32(len_ptr32, 4)) write_u32(len_ptr32, static_cast<u32>(*len64));
+        if (g_verbose >= 1 && nt_success(s) && recv32 && (arg32(r, sp, 1) & 0x20000u) && is_valid_mem32(recv32, 0x18)) {
+            static std::atomic<u32> s_rpc_rep_logs{0};
+            if (s_rpc_rep_logs.fetch_add(1, std::memory_order_relaxed) < 40) {
+                u16 dlen = 0, type = 0;
+                std::memcpy(&dlen, reinterpret_cast<const void*>(static_cast<uintptr_t>(recv32 + 0)), 2);
+                std::memcpy(&type, reinterpret_cast<const void*>(static_cast<uintptr_t>(recv32 + 4)), 2);
+                const u32 mid = read_u32(recv32 + 16);
+                const u32 nwords = std::min<u32>(12, dlen / 4);
+                char words[160]{};
+                size_t pos = 0;
+                for (u32 i = 0; i < nwords && is_valid_mem32(recv32 + 0x18 + i * 4, 4) && pos + 10 < sizeof(words); ++i) {
+                    pos += static_cast<size_t>(std::snprintf(words + pos, sizeof(words) - pos, "%s%08x",
+                                                             i ? " " : "", read_u32(recv32 + 0x18 + i * 4)));
+                }
+                std::fprintf(stderr, "<%d> [wp81-rpc-rep] port=0x%x dlen=%u type=0x%x id=%u words=%s\n",
+                             static_cast<int>(getpid()), static_cast<u32>(port), dlen, type, mid, words);
+                std::fflush(stderr);
+            }
+        }
         return s;
     }
     if (std::strcmp(name, "NtAlpcCreatePortSection") == 0) {
@@ -3008,16 +3047,44 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         });
     }
     if (std::strcmp(name, "NtAccessCheck") == 0) {
-        return call_nt64(name, {
-            widen_sd(arg32(r, sp, 0)),
-            expand_handle(arg32(r, sp, 1)),
-            arg32(r, sp, 2),
-            arg32(r, sp, 3),
+        const u32 sd32 = arg32(r, sp, 0);
+        const u32 tok32 = arg32(r, sp, 1);
+        const u32 des32 = arg32(r, sp, 2);
+        const u32 map32 = arg32(r, sp, 3);
+        const u32 granted32 = arg32(r, sp, 6);
+        const u32 astat32 = arg32(r, sp, 7);
+        NTSTATUS s = call_nt64(name, {
+            widen_sd(sd32),
+            expand_handle(tok32),
+            des32,
+            map32,
             arg32(r, sp, 4),
             arg32(r, sp, 5),
-            arg32(r, sp, 6),
-            arg32(r, sp, 7),
+            granted32,
+            astat32,
         });
+        if (g_verbose >= 1) {
+            static std::atomic<u32> s_ac_logs{0};
+            if (s_ac_logs.fetch_add(1, std::memory_order_relaxed) < 30) {
+                u16 sd_ctl = 0;
+                if (sd32 && is_valid_mem32(sd32 + 2, 2)) {
+                    std::memcpy(&sd_ctl, reinterpret_cast<const void*>(static_cast<uintptr_t>(sd32 + 2)), 2);
+                }
+                u32 gm0 = 0, gm1 = 0, gm2 = 0, gm3 = 0;
+                if (map32 && is_valid_mem32(map32, 16)) {
+                    gm0 = read_u32(map32 + 0);
+                    gm1 = read_u32(map32 + 4);
+                    gm2 = read_u32(map32 + 8);
+                    gm3 = read_u32(map32 + 12);
+                }
+                const u32 granted = (granted32 && is_valid_mem32(granted32, 4)) ? read_u32(granted32) : 0;
+                const u32 astat = (astat32 && is_valid_mem32(astat32, 4)) ? read_u32(astat32) : 0;
+                std::fprintf(stderr, "<%d> [wp81-ac] NtAccessCheck(sd=0x%08x ctl=0x%04x tok=0x%08x des=0x%08x gm=%x/%x/%x/%x) -> s=0x%08x granted=0x%08x astat=0x%08x\n",
+                             static_cast<int>(getpid()), sd32, sd_ctl, tok32, des32, gm0, gm1, gm2, gm3, s, granted, astat);
+                std::fflush(stderr);
+            }
+        }
+        return s;
     }
     if (std::strcmp(name, "NtAccessCheckByType") == 0) {
         return call_nt64(name, {

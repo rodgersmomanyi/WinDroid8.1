@@ -21,6 +21,7 @@
 #include "../thread.hpp"
 #include "../vm.hpp"
 #include "../wow/wow.hpp"
+#include "../wp81/wp81.hpp"
 
 namespace pn {
 
@@ -103,7 +104,7 @@ bool take(const std::shared_ptr<KeyRequest>& r) {
 
 void put_status(u64 iosb, NTSTATUS s) {
     // The program may have freed it by now: this may be a thread that has nothing to do with it.
-    const bool is32 = wow::active();  // wow64.dll passes on what the 32-bit program gave it
+    const bool is32 = wow::active() || wp81::active();  // wow64.dll/wp81 passes on what the 32-bit program gave it
     if (!AddressSpace::get().writable(iosb, is32 ? 8 : 16)) return;
     if (is32) *gp<u64>(iosb) = s;
     else put_iosb(iosb, s, 0);
@@ -166,7 +167,7 @@ NTSTATUS check_key_request(Call& c, int first) {
     const u32 filter = c.arg32(first + 4);
     if (filter & OUTLIVES_THREAD) {
         if (!c.flag(first + 8) || c.arg(first + 1) || !c.arg(first)) return st::INVALID_PARAMETER;
-    } else if (!AddressSpace::get().writable(c.arg(first + 3), wow::active() ? 8 : 16)) {
+    } else if (!AddressSpace::get().writable(c.arg(first + 3), (wow::active() || wp81::active()) ? 8 : 16)) {
         return st::ACCESS_VIOLATION;
     }
     return filter & ~(OUTLIVES_THREAD | 15) ? st::INVALID_PARAMETER : st::SUCCESS;

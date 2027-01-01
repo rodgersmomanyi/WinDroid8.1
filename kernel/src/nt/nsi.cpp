@@ -25,6 +25,7 @@
 #include "../phone.hpp"
 #include "../vm.hpp"
 #include "../wow/wow.hpp"
+#include "../wp81/wp81.hpp"
 
 namespace pn {
 
@@ -828,7 +829,7 @@ static const char* fields_of(u32 code) {
 
 NTSTATUS nsi_ioctl(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64& info) {
     info = 0;
-    const bool narrow = wow::active();
+    const bool narrow = wow::active() || wp81::active();
     if (const char* fields = narrow ? fields_of(code) : nullptr) {
         const Widened wide(in, in_len, fields);
         if (!wide) return st::INVALID_PARAMETER;

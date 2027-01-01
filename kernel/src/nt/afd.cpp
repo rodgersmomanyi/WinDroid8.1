@@ -32,6 +32,7 @@
 #include "../thread.hpp"
 #include "../vm.hpp"
 #include "../wow/wow.hpp"
+#include "../wp81/wp81.hpp"
 #include "addrsort.hpp"
 #include "alpc.hpp"
 #include "netguard.hpp"
@@ -459,7 +460,7 @@ struct Buffers {
 
 Buffers buffers_of(u64 array, u32 count) {  // WSABUF {ULONG len; CHAR* buf}
     Buffers b;
-    const bool narrow = wow::active();
+    const bool narrow = wow::active() || wp81::active();
     const u32 word = narrow ? 4 : 8;
     for (u32 i = 0; i < count && i < IOV_MAX; ++i) {
         const u64 at = array + 2ull * word * i;
@@ -521,7 +522,7 @@ NTSTATUS receive(const Io& io, Receive rx, bool may_wait) {
         }
         if (!ep->stream()) PN_TRACE("    fd %d receives %zd bytes from %s", ep->fd, n, address_text(from).c_str());
         u32 used = 0, room = rx.control_len ? *gp<u32>(rx.control_len) : 0;
-        const bool narrow = wow::active();
+        const bool narrow = wow::active() || wp81::active();
         const u32 head = narrow ? 12 : 16, align = narrow ? 3 : 7;
         for (cmsghdr* h = CMSG_FIRSTHDR(&m); h; h = CMSG_NXTHDR(&m, h)) {
             // WSACMSGHDR {SIZE_T length; INT level, type}, then the data; the index is a ULONG in both.
@@ -723,7 +724,7 @@ const Option* option_of(u32 level, u32 name) {
 // SIO_ADDRESS_LIST_SORT. SOCKET_ADDRESS_LIST {INT count; {SOCKADDR* address; INT length}[]} in and out, which may be the
 // same buffer; the entries go on pointing to the caller's addresses.
 NTSTATUS sort_addresses(const Io& io, u64 data, u64 data_len, u64 out, u32 out_len) {
-    const bool narrow = wow::active();
+    const bool narrow = wow::active() || wp81::active();
     const u32 word = narrow ? 4 : 8, entry = 2 * word;
     if (data_len < word) return st::INVALID_PARAMETER;
     const u32 count = *gp<u32>(data);
@@ -821,7 +822,7 @@ NTSTATUS transport_ioctl(const Io& io, Endpoint& ep, u64 in, u32 in_len, u64 out
 NTSTATUS poll_request(const Io& io, u64 in, u32 in_len, u64 out, u32 out_len) {
     // {LARGE_INTEGER Timeout; ULONG NumberOfHandles; BOOLEAN Unique; {HANDLE, ULONG events, NTSTATUS}[]}
     if (in_len < 16) return st::INVALID_PARAMETER;
-    const bool narrow = wow::active();
+    const bool narrow = wow::active() || wp81::active();
     const u32 word = narrow ? 4 : 8, each = word + 8;
     u32 n = *gp<u32>(in + 8);
     if (in_len < 16 + u64{each} * n || out_len < 16) return st::INVALID_PARAMETER;
@@ -979,7 +980,7 @@ NTSTATUS afd_ioctl(Call& c, const std::shared_ptr<File>& f, u64 event, u64 apc, 
     if ((code >> 12) != 0x12) return st::INVALID_DEVICE_REQUEST;
     bool needs_socket = op != 1 && op != 9 && op != 49;
     if (needs_socket && ep->fd < 0) return st::INVALID_PARAMETER;
-    const bool narrow = wow::active();
+    const bool narrow = wow::active() || wp81::active();
     std::optional<Widened> wide;
     if (const char* fields = narrow ? fields_of(op) : nullptr) {
         wide.emplace(in, in_len, fields);
