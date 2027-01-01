@@ -558,7 +558,16 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             PN_INFO("[wp81] NtTerminateProcess(self, status=0x%08x)", status);
             return st::SUCCESS;
         }
-        return call_nt64(name, {expand_handle(h), status});
+        if (t_self) {
+            if (Handler fn = find_syscall_handler(name)) {
+                ucontext_t uc{};
+                uc.uc_mcontext.regs[0] = (h >= 0xFFFFFFF0u) ? static_cast<u64>(static_cast<i64>(static_cast<i32>(h))) : static_cast<u64>(h);
+                uc.uc_mcontext.regs[1] = status;
+                Call c{&uc, t_self};
+                return static_cast<NTSTATUS>(fn(c));
+            }
+        }
+        return st::SUCCESS;
     }
     if (std::strcmp(name, "NtTerminateThread") == 0) {
         const u32 h = arg32(r, sp, 0);
@@ -569,7 +578,16 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             PN_INFO("[wp81] NtTerminateThread(self, status=0x%08x)", status);
             return st::SUCCESS;
         }
-        return call_nt64(name, {expand_handle(h), status});
+        if (t_self) {
+            if (Handler fn = find_syscall_handler(name)) {
+                ucontext_t uc{};
+                uc.uc_mcontext.regs[0] = (h >= 0xFFFFFFF0u) ? static_cast<u64>(static_cast<i64>(static_cast<i32>(h))) : static_cast<u64>(h);
+                uc.uc_mcontext.regs[1] = status;
+                Call c{&uc, t_self};
+                return static_cast<NTSTATUS>(fn(c));
+            }
+        }
+        return st::SUCCESS;
     }
 
     if (std::strcmp(name, "NtQuerySystemInformation") == 0) {
