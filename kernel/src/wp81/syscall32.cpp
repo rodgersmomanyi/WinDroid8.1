@@ -2661,6 +2661,9 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             info_len_ptr,
         });
         if (nt_success(s) && max_msg_ptr && is_writable_mem32(max_msg_ptr, 4)) {
+            if (upper == u"\\SECURITY\\WXAPIPORT" && read_u32(max_msg_ptr) == 0x50u) {
+                write_u32(max_msg_ptr, 0x40u);
+            }
             if (upper == u"\\SERMCOMMANDPORT" || upper == u"\\POWERPORT" || read_u32(max_msg_ptr) == 0) {
                 write_u32(max_msg_ptr, 0x100u);
             }

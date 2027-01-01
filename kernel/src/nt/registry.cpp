@@ -440,6 +440,7 @@ NTSYS(NtQueryValueKey) {
     auto k = key_of(c.arg(0), s);
     if (!k) return s;
     std::u16string name = read_ustr(c.arg(1));
+    if (making_accounts() && upcase(name) == u"MINISETUPINPROGRESS") return st::OBJECT_NAME_NOT_FOUND;
     RegistryLock lk;
     const RegValue* v = reg_value(*k->node, name);
     PN_TRACE("    value %s\\%s%s", narrow(k->name).c_str(), narrow(name).c_str(), v ? "" : " (none)");

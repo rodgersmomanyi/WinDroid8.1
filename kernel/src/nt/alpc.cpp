@@ -1308,7 +1308,7 @@ NTSTATUS alpc_connect(Call& c, u64 out, const std::u16string& path, u64 port_att
         *gp<u64>(out) = handles().insert(port, 0x1F0001);
         return st::SUCCESS;
     }
-    if (upper == u"\\SECURITY\\WXAPIPORT" && !g_config.phone_boot) {
+    if (upper == u"\\SECURITY\\WXAPIPORT" && (!g_config.phone_boot || making_accounts())) {
         auto port = std::make_shared<PortObject>(nullptr);
         port->wininit = true;
         *gp<u64>(out) = handles().insert(port, 0x1F0001);

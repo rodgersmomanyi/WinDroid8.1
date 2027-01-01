@@ -267,6 +267,14 @@ NTSYS(NtCreateEvent) {
 }
 
 NTSYS(NtOpenEvent) {
+    if (making_accounts() && c.arg(2)) {
+        std::u16string path;
+        if (nt_success(object_path(c.arg(2), path)) && upcase(path) == u"\\INSTALLATION_SECURITY_HOLD") {
+            auto ev = std::make_shared<Event>(true, false);
+            *gp<u64>(c.arg(0)) = handles().insert(ev, c.arg32(1) ? c.arg32(1) : 0x1F0003u);
+            return st::SUCCESS;
+        }
+    }
     return create_named<Event>(c, c.arg(0), c.arg32(1), c.arg(2), ObjType::Event,
                                [] { return std::shared_ptr<Event>(); }, true);
 }

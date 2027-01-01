@@ -130,7 +130,7 @@ bool boot_key(u8 (&key)[16]) {
 }
 
 void accounts_event(const std::u16string& name) {
-    if (!g_making || name != u"\\SAM_SERVICE_STARTED") return;
+    if (!g_making || upcase(name) != u"\\SAM_SERVICE_STARTED") return;
     static std::atomic<bool> once{false};
     if (once.exchange(true)) return;
     PN_INFO("[accounts] made");

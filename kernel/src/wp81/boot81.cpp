@@ -1560,6 +1560,11 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
                 if (!ke::present(acct_pid)) break;
                 ::usleep(250'000);
             }
+            if (ke::present(acct_pid)) {
+                PN_INFO("[wp81-boot] accounts init timed out (pid=%d); ending before wininit", acct_pid);
+                ke::end_process(acct_pid, 0);
+                for (int t = 0; t < 20 && ke::present(acct_pid); ++t) ::usleep(100'000);
+            }
         }
         {
             RegistryLock lk;
