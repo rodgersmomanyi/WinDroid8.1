@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
@@ -73,6 +74,7 @@ struct Win32k32State {
     std::atomic<u32> dcomp_batch_id{1};
     std::shared_ptr<Event> tm_event;
     u32 tm_section_handle = 0;
+    std::deque<u32> dcomp_batches;
 };
 
 Win32k32State& state() {
@@ -513,16 +515,53 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
         case 0x102bu: {  // NtDCompositionGetConnectionBatch(HANDLE hConn, const u64* pFrameId, PVOID* ppBatchOut) -> NTSTATUS
             handled = true;
             if (!is_writable32(r[2], 4u)) return st::ACCESS_VIOLATION;
-            write_u32(r[2], 0u);
+            u32 batch = 0u;
+            u32 h_ev = 0u;
+            bool more = false;
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                if (!s.dcomp_batches.empty()) {
+                    batch = s.dcomp_batches.front();
+                    s.dcomp_batches.pop_front();
+                }
+                more = !s.dcomp_batches.empty();
+                h_ev = s.dcomp_event;
+            }
+            if (batch && is_writable32(batch + 8u, 4u)) {
+                write_u32(batch + 8u, 0u);  // clear m_pNext so dwmcore consumes this single batch cleanly
+            }
+            write_u32(r[2], batch);
+            if (batch) {
+                static std::atomic<u32> s_got{0};
+                const u32 n = s_got.fetch_add(1, std::memory_order_relaxed);
+                if (n < 10u) {
+                    PN_INFO("[wp81-w32k] NtDCompositionGetConnectionBatch(conn=0x%08x) #%u -> batch=0x%08x (more=%d)",
+                            r[0], n + 1u, batch, more ? 1 : 0);
+                }
+                if (more && h_ev) {
+                    call_win32k64("NtSetEvent", {static_cast<u64>(h_ev), 0ull});
+                }
+            }
             return st::SUCCESS;
         }
         case 0x1045u: {  // NtDCompositionSubmitDWMBatch(HANDLE hChannel, PVOID pBatch) -> NTSTATUS
             handled = true;
+            const u32 batch = r[1];
+            u32 h_ev = 0u;
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                if (batch) s.dcomp_batches.push_back(batch);
+                h_ev = s.dcomp_event;
+            }
+            s.dcomp_batch_id.fetch_add(1, std::memory_order_relaxed);
+            if (h_ev) {
+                call_win32k64("NtSetEvent", {static_cast<u64>(h_ev), 0ull});
+            }
             static std::atomic<u32> s_batches{0};
             const u32 n = s_batches.fetch_add(1, std::memory_order_relaxed);
             if (n < 10u) {
-                PN_INFO("[wp81-w32k] NtDCompositionSubmitDWMBatch(chan=0x%08x batch=0x%08x) #%u -> 0",
-                        r[0], r[1], n + 1u);
+                PN_INFO("[wp81-w32k] NtDCompositionSubmitDWMBatch(chan=0x%08x batch=0x%08x ev=0x%08x) #%u -> 0",
+                        r[0], batch, h_ev, n + 1u);
             }
             return st::SUCCESS;
         }

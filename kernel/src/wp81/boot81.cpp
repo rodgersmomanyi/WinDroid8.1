@@ -473,10 +473,14 @@ void seed_wp81_profiles(const std::string& root_dir) {
     while (!c_root.empty() && c_root.back() == '/') c_root.pop_back();
     const char* dirs[] = {
         "/Data/Users/Default",
+        "/Data/Users/Default/AppData/Local",
         "/Data/Users/DefApps/AppData/Local/Microsoft/Windows",
         "/Data/Users/Public",
         "/Data/SharedData/ServiceProfiles/NetworkService",
+        "/Data/SharedData/ServiceProfiles/NetworkService/AppData/Local",
         "/Data/SharedData/ServiceProfiles/LocalService",
+        "/Data/SharedData/ServiceProfiles/LocalService/AppData/Local",
+        "/Data/SharedData/ServiceProfiles/LocalService/AppData/Roaming",
     };
     for (const char* d : dirs) mkdirs_p(c_root + d);
     const char* hives[] = {
@@ -1685,7 +1689,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
             push_line("COREUIREGISTRAR LIVE", "PORT: \\BASENAMEDOBJECTS\\COREUIREGISTRAR");
         }
 
-        if (!started_mobileui && (saw_coreui || (saw_epmapper && ticks_since_epmapper >= 20) || ticks_since_start >= 100)) {
+        if (!started_mobileui && (saw_coreui || (saw_epmapper && ticks_since_epmapper >= 160) || ticks_since_start >= 240)) {
             started_mobileui = true;
             ticks_since_mobileui = 0;
             push_line("LAUNCHING MOBILEUI.EXE",

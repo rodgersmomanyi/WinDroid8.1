@@ -1457,6 +1457,19 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             arg32(r, sp, 10),
         });
     }
+    if (std::strcmp(name, "NtNotifyChangeDirectoryFile") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            expand_handle(arg32(r, sp, 1)),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            narrow_iosb(arg32(r, sp, 4)),
+            arg32(r, sp, 5),
+            arg32(r, sp, 6),
+            arg32(r, sp, 7),
+            arg32(r, sp, 8),
+        });
+    }
     if (std::strcmp(name, "NtDeviceIoControlFile") == 0 || std::strcmp(name, "NtFsControlFile") == 0) {
         return call_nt64(name, {
             expand_handle(arg32(r, sp, 0)),
@@ -1909,6 +1922,24 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
         return s;
     }
+    if (std::strcmp(name, "NtOpenPrivateNamespace") == 0 ||
+        std::strcmp(name, "NtCreatePrivateNamespace") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        *h64 = 0;
+        NTSTATUS s = call_nt64(name, {
+            reinterpret_cast<u64>(h64),
+            arg32(r, sp, 1),
+            widen_oa(arg32(r, sp, 2)),
+            arg32(r, sp, 3),  // boundary descriptor pointer (32-bit layout)
+        });
+        if (nt_success(s) && h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtDeletePrivateNamespace") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0))});
+    }
     if (std::strcmp(name, "NtQueryObject") == 0) {
         const u64 h = expand_handle(arg32(r, sp, 0));
         const u32 cls = arg32(r, sp, 1);
@@ -2213,6 +2244,12 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             *reinterpret_cast<u8*>(static_cast<uintptr_t>(buf)) = 0;
             return st::SUCCESS;
         }
+        if (cls == 0x18) {  // ThreadPagePriority (4 bytes)
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 4);
+            if (len < 4 || !is_writable_mem32(buf, 4)) return st::INFO_LENGTH_MISMATCH;
+            write_u32(buf, t_self ? t_self->page_priority : 5u);
+            return st::SUCCESS;
+        }
         return st::INVALID_INFO_CLASS;
     }
     if (std::strcmp(name, "NtSetInformationThread") == 0) {
@@ -2355,6 +2392,35 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), arg32(r, sp, 2),
             arg32(r, sp, 3), arg32(r, sp, 4), arg32(r, sp, 5), arg32(r, sp, 6),
         });
+    }
+    if (std::strcmp(name, "NtSetTimerEx") == 0) {
+        const u64 h = expand_handle(arg32(r, sp, 0));
+        const u32 cls = arg32(r, sp, 1);
+        const u32 info32 = arg32(r, sp, 2);
+        const u32 len32 = arg32(r, sp, 3);
+        if (cls != 0) return st::INVALID_INFO_CLASS;
+        if (len32 < 0x20 || !info32 || !is_valid_mem32(info32, 0x20)) return st::INFO_LENGTH_MISMATCH;
+        auto* info64 = scratch.alloc<u8>(0x30);
+        if (!info64) return st::NO_MEMORY;
+        std::memset(info64, 0, 0x30);
+        // 32-bit TIMER_SET_COALESCABLE_TIMER_INFO (0x20) -> 64-bit (0x30):
+        // +0x00 DueTime(8), +0x08 ApcRoutine(4->8@0x08), +0x0C ApcContext(4->8@0x10),
+        // +0x10 WakeContext(4->8@0x18), +0x14 Period(4@0x20), +0x18 TolerableDelay(4@0x24),
+        // +0x1C PreviousState(4->8@0x28)
+        std::memcpy(info64 + 0x00, reinterpret_cast<const void*>(static_cast<uintptr_t>(info32)), 8);
+        const u64 apc = read_u32(info32 + 0x08);
+        const u64 ctx = read_u32(info32 + 0x0C);
+        const u64 wake = read_u32(info32 + 0x10);
+        const u32 period = read_u32(info32 + 0x14);
+        const u32 delay = read_u32(info32 + 0x18);
+        const u64 prev = read_u32(info32 + 0x1C);
+        std::memcpy(info64 + 0x08, &apc, 8);
+        std::memcpy(info64 + 0x10, &ctx, 8);
+        std::memcpy(info64 + 0x18, &wake, 8);
+        std::memcpy(info64 + 0x20, &period, 4);
+        std::memcpy(info64 + 0x24, &delay, 4);
+        std::memcpy(info64 + 0x28, &prev, 8);
+        return call_nt64(name, {h, 0, reinterpret_cast<u64>(info64), 0x30});
     }
     if (std::strcmp(name, "NtSetTimer2") == 0) {
         const u32 due32 = arg32(r, sp, 1);
