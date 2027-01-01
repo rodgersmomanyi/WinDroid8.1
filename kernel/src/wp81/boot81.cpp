@@ -7,6 +7,7 @@
 #include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -427,6 +428,66 @@ void install_crash_handler() {
 }
 
 std::atomic<bool> g_zygote_ready{false};
+
+void mkdirs_p(const std::string& path) {
+    std::string cur;
+    for (size_t i = 0; i < path.size(); ++i) {
+        cur.push_back(path[i]);
+        if ((path[i] == '/' && i > 0) || i + 1 == path.size()) {
+            ::mkdir(cur.c_str(), 0755);
+        }
+    }
+}
+
+void copy_file_if_missing(const std::string& src, const std::string& dst) {
+    struct stat sb{};
+    if (::stat(dst.c_str(), &sb) == 0 && sb.st_size > 0) return;
+    int in = ::open(src.c_str(), O_RDONLY | O_CLOEXEC);
+    if (in < 0) return;
+    int out = ::open(dst.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (out < 0) { ::close(in); return; }
+    char buf[16384];
+    ssize_t n;
+    while ((n = ::read(in, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = ::write(out, buf + off, static_cast<size_t>(n - off));
+            if (w <= 0) break;
+            off += w;
+        }
+    }
+    ::close(out);
+    ::close(in);
+}
+
+void seed_wp81_profiles(const std::string& root_dir) {
+    ResolvedPath def_rp{};
+    if (!nt_success(resolve_nt_path(u"\\??\\C:\\Windows\\System32\\config\\DEFAULT", def_rp)) || !def_rp.exists) {
+        PN_INFO("[wp81-boot] DEFAULT hive not found for profile seeding");
+        return;
+    }
+    ResolvedPath c_rp{};
+    std::string c_root = (nt_success(resolve_nt_path(u"\\??\\C:\\", c_rp)) && !c_rp.host.empty())
+                             ? c_rp.host
+                             : (root_dir + "/c");
+    while (!c_root.empty() && c_root.back() == '/') c_root.pop_back();
+    const char* dirs[] = {
+        "/Data/Users/Default",
+        "/Data/Users/DefApps/AppData/Local/Microsoft/Windows",
+        "/Data/Users/Public",
+        "/Data/SharedData/ServiceProfiles/NetworkService",
+        "/Data/SharedData/ServiceProfiles/LocalService",
+    };
+    for (const char* d : dirs) mkdirs_p(c_root + d);
+    const char* hives[] = {
+        "/Data/Users/Default/NTUSER.DAT",
+        "/Data/Users/DefApps/NTUSER.DAT",
+        "/Data/SharedData/ServiceProfiles/NetworkService/NTUSER.DAT",
+        "/Data/SharedData/ServiceProfiles/LocalService/NTUSER.DAT",
+    };
+    for (const char* h : hives) copy_file_if_missing(def_rp.host, c_root + h);
+    PN_INFO("[wp81-boot] seeded WP8.1 profile directories and NTUSER.DAT hives under %s", c_root.c_str());
+}
 
 void init_pocketnt_for_wp81(const std::string& root_dir, u64 parent_pid, u64 token_state_val, bool with_zygote) {
     g_config.build = kDefaultBuild;
@@ -1244,6 +1305,7 @@ bool spawn_wp81_direct(const std::u16string& nt_img, const std::u16string& cmdli
     const u32 build = info.build ? info.build : kDefaultBuild;
     setup_wp81_kusd(build);
     init_wp81_csr(build, true);
+    seed_wp81_profiles(root_dir);
 
     u32 ntdll_base = 0;
     u64 ldr_init_thunk = 0;
@@ -1539,6 +1601,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
     const u32 build = info.build ? info.build : kDefaultBuild;
     setup_wp81_kusd(build);
     init_wp81_csr(build, true);
+    seed_wp81_profiles(root_dir);
 
     auto has_port = [](const char16_t* name) -> bool {
         ke::Guard g;
@@ -1591,11 +1654,13 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
     bool started_mobileui = false;
     bool started_starthost = false;
     int ticks_since_start = 0;
+    int ticks_since_epmapper = 0;
     int ticks_since_mobileui = 0;
 
     while (!fb.shutdown_requested() && !stop_requested()) {
         ::usleep(250'000);
         ++ticks_since_start;
+        if (saw_epmapper) ++ticks_since_epmapper;
 
         if (!saw_flip && win32k::display().flips.load(std::memory_order_acquire) > 0) {
             saw_flip = true;
@@ -1620,10 +1685,11 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
             push_line("COREUIREGISTRAR LIVE", "PORT: \\BASENAMEDOBJECTS\\COREUIREGISTRAR");
         }
 
-        if (!started_mobileui && (saw_epmapper || ticks_since_start >= 80)) {
+        if (!started_mobileui && (saw_coreui || (saw_epmapper && ticks_since_epmapper >= 20) || ticks_since_start >= 100)) {
             started_mobileui = true;
             ticks_since_mobileui = 0;
-            push_line("LAUNCHING MOBILEUI.EXE", saw_epmapper ? "EPMAPPER READY" : "WARMUP TIMEOUT -> LAUNCHING");
+            push_line("LAUNCHING MOBILEUI.EXE",
+                      saw_coreui ? "COREUIREGISTRAR READY" : (saw_epmapper ? "EPMAPPER READY" : "WARMUP TIMEOUT -> LAUNCHING"));
             int mp = 0;
             spawn_wp81_direct(u"\\??\\C:\\Windows\\System32\\MobileUI.exe", u"MobileUI.exe", &mp);
             if (mp > 0) {

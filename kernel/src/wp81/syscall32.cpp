@@ -190,26 +190,6 @@ bool decode_thumb2_syscall_stub(u64 addr, u32& ssn_out) {
     return false;
 }
 
-thread_local u32 t_svc_trace = 0;
-std::atomic<u32> g_svc_trace_triggers{0};
-
-std::string read_ustr32_narrow(u32 ustr32_addr) {
-    if (!ustr32_addr || !is_valid_mem32(ustr32_addr, sizeof(UnicodeString32))) return {};
-    UnicodeString32 u32s{};
-    std::memcpy(&u32s, reinterpret_cast<const void*>(static_cast<uintptr_t>(ustr32_addr)), sizeof(u32s));
-    if (!u32s.Length || !u32s.Buffer || (u32s.Length & 1u) || u32s.Length > 512u) return {};
-    if (!is_valid_mem32(u32s.Buffer, u32s.Length)) return {};
-    std::u16string w(reinterpret_cast<const char16_t*>(static_cast<uintptr_t>(u32s.Buffer)), u32s.Length / 2);
-    return narrow(w);
-}
-
-std::string read_oa32_name_narrow(u32 oa32_addr) {
-    if (!oa32_addr || !is_valid_mem32(oa32_addr, sizeof(ObjectAttributes32))) return {};
-    ObjectAttributes32 a32{};
-    std::memcpy(&a32, reinterpret_cast<const void*>(static_cast<uintptr_t>(oa32_addr)), sizeof(a32));
-    return a32.ObjectName ? read_ustr32_narrow(a32.ObjectName) : std::string{};
-}
-
 // Direct NT 6.3 32-bit Phase 1-2 syscall implementations that operate cleanly even in standalone
 // bring-up / --wp81-selftest mode without requiring a 64-bit ntdll.dll context.
 u64 now_qpc_100ns() {
@@ -3044,32 +3024,23 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             arg32(r, sp, 7),
         });
         if (len_ptr32 && is_writable_mem32(len_ptr32, 4)) write_u32(len_ptr32, static_cast<u32>(*len64));
-        if (nt_success(s) && recv32 && (arg32(r, sp, 1) & 0x20000u) && is_valid_mem32(recv32, 0x18)) {
-            u16 dlen = 0, type = 0;
-            std::memcpy(&dlen, reinterpret_cast<const void*>(static_cast<uintptr_t>(recv32 + 0)), 2);
-            std::memcpy(&type, reinterpret_cast<const void*>(static_cast<uintptr_t>(recv32 + 4)), 2);
-            if (dlen == 304 && is_valid_mem32(recv32 + 0x18 + 11 * 4, 4)) {
-                const u32 w11 = read_u32(recv32 + 0x18 + 11 * 4);
-                if ((w11 == 0x3e4u || w11 == 0x3e5u) && g_svc_trace_triggers.fetch_add(1, std::memory_order_relaxed) < 2u) {
-                    t_svc_trace = 180u;
-                    PN_INFO("[wp81-svc] armed 180-syscall trace after logon LUID=0x%x", w11);
+        if (g_verbose >= 1 && nt_success(s) && recv32 && (arg32(r, sp, 1) & 0x20000u) && is_valid_mem32(recv32, 0x18)) {
+            static std::atomic<u32> s_rpc_rep_logs{0};
+            if (s_rpc_rep_logs.fetch_add(1, std::memory_order_relaxed) < 40) {
+                u16 dlen = 0, type = 0;
+                std::memcpy(&dlen, reinterpret_cast<const void*>(static_cast<uintptr_t>(recv32 + 0)), 2);
+                std::memcpy(&type, reinterpret_cast<const void*>(static_cast<uintptr_t>(recv32 + 4)), 2);
+                const u32 mid = read_u32(recv32 + 16);
+                const u32 nwords = std::min<u32>(12, dlen / 4);
+                char words[160]{};
+                size_t pos = 0;
+                for (u32 i = 0; i < nwords && is_valid_mem32(recv32 + 0x18 + i * 4, 4) && pos + 10 < sizeof(words); ++i) {
+                    pos += static_cast<size_t>(std::snprintf(words + pos, sizeof(words) - pos, "%s%08x",
+                                                             i ? " " : "", read_u32(recv32 + 0x18 + i * 4)));
                 }
-            }
-            if (g_verbose >= 1) {
-                static std::atomic<u32> s_rpc_rep_logs{0};
-                if (s_rpc_rep_logs.fetch_add(1, std::memory_order_relaxed) < 40) {
-                    const u32 mid = read_u32(recv32 + 16);
-                    const u32 nwords = std::min<u32>(12, dlen / 4);
-                    char words[160]{};
-                    size_t pos = 0;
-                    for (u32 i = 0; i < nwords && is_valid_mem32(recv32 + 0x18 + i * 4, 4) && pos + 10 < sizeof(words); ++i) {
-                        pos += static_cast<size_t>(std::snprintf(words + pos, sizeof(words) - pos, "%s%08x",
-                                                                 i ? " " : "", read_u32(recv32 + 0x18 + i * 4)));
-                    }
-                    std::fprintf(stderr, "<%d> [wp81-rpc-rep] port=0x%x dlen=%u type=0x%x id=%u words=%s\n",
-                                 static_cast<int>(getpid()), static_cast<u32>(port), dlen, type, mid, words);
-                    std::fflush(stderr);
-                }
+                std::fprintf(stderr, "<%d> [wp81-rpc-rep] port=0x%x dlen=%u type=0x%x id=%u words=%s\n",
+                             static_cast<int>(getpid()), static_cast<u32>(port), dlen, type, mid, words);
+                std::fflush(stderr);
             }
         }
         return s;
@@ -3821,24 +3792,6 @@ u32 dispatch_syscall32(u32 ssn, u32* r, u32 sp, Arm32State& st) {
                             static_cast<unsigned long long>(st.syscalls), ssn, name, st.lr_at_syscall,
                             r0_in, r1_in, r2_in, r3_in, s);
                 }
-            }
-            if (t_svc_trace > 0) {
-                --t_svc_trace;
-                std::string extra;
-                if (std::strcmp(name, "NtOpenKey") == 0 || std::strcmp(name, "NtOpenKeyEx") == 0 ||
-                    std::strcmp(name, "NtCreateKey") == 0 || std::strcmp(name, "NtOpenFile") == 0 ||
-                    std::strcmp(name, "NtCreateFile") == 0 || std::strcmp(name, "NtOpenEvent") == 0 ||
-                    std::strcmp(name, "NtCreateNamedPipeFile") == 0 || std::strcmp(name, "NtOpenSection") == 0) {
-                    extra = read_oa32_name_narrow(r2_in);
-                } else if (std::strcmp(name, "NtQueryAttributesFile") == 0 || std::strcmp(name, "NtQueryFullAttributesFile") == 0) {
-                    extra = read_oa32_name_narrow(r0_in);
-                } else if (std::strcmp(name, "NtQueryValueKey") == 0) {
-                    extra = read_ustr32_narrow(r1_in);
-                }
-                PN_INFO("[wp81-svc #%llu] %s lr=0x%08x (r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x%s%s",
-                        static_cast<unsigned long long>(st.syscalls), name, st.lr_at_syscall,
-                        r0_in, r1_in, r2_in, r3_in, s,
-                        extra.empty() ? "" : " name=", extra.c_str());
             }
             if (g_verbose >= 1 && st.syscalls <= 2500) {
                 std::fprintf(stderr, "[wp81-sys #%llu] ssn=0x%04x %s(r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x\n",

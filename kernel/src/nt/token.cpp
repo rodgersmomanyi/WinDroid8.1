@@ -700,6 +700,11 @@ static NTSTATUS create_token(Call& c, int rest) {
             i.privileges |= 1ull << luid & kAllPrivileges;
             if (*gp<u32>(privileges + 12 + 12 * k) & 2) t->enabled |= 1ull << luid & kAllPrivileges;
         }
+    if (wp81::active() && i.privileges == 0 &&
+        (t->account == Account::NetworkService || t->account == Account::LocalService)) {
+        i.privileges = kAllPrivileges;
+        t->enabled |= kDefaultEnabled;
+    }
     if (u64 p = c.arg(rest)) Sid::read(*gp<u64>(p), i.owner);
     if (u64 p = c.arg(rest + 1)) Sid::read(*gp<u64>(p), i.primary_group);
     if (u64 p = c.arg(rest + 2); p && *gp<u64>(p)) i.default_dacl.assign(gp<char>(*gp<u64>(p)), *gp<u16>(*gp<u64>(p) + 2));
