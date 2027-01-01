@@ -13,12 +13,14 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <linux/memfd.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 
+#include "../boot.hpp"
 #include "../fs.hpp"
 #include "../image.hpp"
 #include "../ke.hpp"
@@ -165,6 +167,26 @@ NTSTATUS alloc_guest32(u32& base, u32 size, u32 prot) {
     return s;
 }
 
+static void put_ksystem_time32(u8* at, u64 v) {
+    // Readers retry until High1Time == High2Time.
+    auto* p = reinterpret_cast<volatile u32*>(at);
+    p[2] = static_cast<u32>(v >> 32);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    p[0] = static_cast<u32>(v);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    p[1] = static_cast<u32>(v >> 32);
+}
+
+static void update_wp81_kusd_clocks(u8* kusd) {
+    const u64 it = interrupt_time_100ns();
+    const u64 st = system_time_100ns();
+    const u64 ticks = it / 156250ull;
+    put_ksystem_time32(kusd + 0x008, it);     // InterruptTime
+    put_ksystem_time32(kusd + 0x014, st);     // SystemTime
+    put_ksystem_time32(kusd + 0x320, ticks);  // TickCount (KSYSTEM_TIME)
+    *reinterpret_cast<volatile u32*>(kusd + 0x000) = static_cast<u32>(ticks);  // TickCountLowDeprecated
+}
+
 NTSTATUS setup_wp81_kusd(u32 build) {
     u64 base = kKusdAddress;
     u64 sz = 4096;
@@ -182,15 +204,8 @@ NTSTATUS setup_wp81_kusd(u32 build) {
     auto put16 = [&](u32 off, u16 v) { std::memcpy(kusd + off, &v, 2); };
     auto put64 = [&](u32 off, u64 v) { std::memcpy(kusd + off, &v, 8); };
 
-    put32(0x000, 1u);           // TickCountLowDeprecated
     put32(0x004, 0x0FA00000u);  // TickCountMultiplier (15.625ms)
-    // InterruptTime (KSYSTEM_TIME at 0x008: LowPart, High1Time, High2Time)
-    put32(0x008, 100000u);
-    // SystemTime (KSYSTEM_TIME at 0x014: ~2026-01-01 in Windows FILETIME)
-    const u64 ft = 134117088000000000ull;
-    put32(0x014, static_cast<u32>(ft));
-    put32(0x018, static_cast<u32>(ft >> 32));
-    put32(0x01C, static_cast<u32>(ft >> 32));
+    update_wp81_kusd_clocks(kusd);
     put16(0x02C, IMAGE_FILE_MACHINE_ARMNT);  // ImageNumberLow
     put16(0x02E, IMAGE_FILE_MACHINE_ARMNT);  // ImageNumberHigh
     const std::u16string root = u"C:\\Windows";
@@ -209,9 +224,21 @@ NTSTATUS setup_wp81_kusd(u32 build) {
     put32(0x2D8, 1u);        // ActiveConsoleId
     put32(0x2E8, 512u * 1024u);  // NumberOfPhysicalPages (2 GB)
     put64(0x300, 10'000'000ull); // QpcFrequency (10 MHz)
-    put32(0x320, 1u);        // TickCountQuad low
     put32(0x3C0, 1u);        // ActiveProcessorCount
     put32(0x3C4, 1u);        // ActiveGroupCount
+
+    // Keep InterruptTime, SystemTime, and TickCount advancing in real time (fork-safe:
+    // called after spawn_init forks the zygote in boot_wp81).
+    static std::atomic<bool> s_kusd_clock_started{false};
+    if (!s_kusd_clock_started.exchange(true)) {
+        std::thread([]() {
+            auto* k = reinterpret_cast<u8*>(static_cast<uintptr_t>(kKusdAddress));
+            for (;;) {
+                ::usleep(15625);
+                update_wp81_kusd_clocks(k);
+            }
+        }).detach();
+    }
     return st::SUCCESS;
 }
 

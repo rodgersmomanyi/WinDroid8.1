@@ -19,6 +19,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "../boot.hpp"
 #include "../fs.hpp"
 #include "../image.hpp"
 #include "../ke.hpp"
@@ -447,6 +448,9 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         std::strcmp(name, "NtIsUILanguageComitted") == 0 ||
         std::strcmp(name, "NtCloseObjectAuditAlarm") == 0 ||
         std::strcmp(name, "NtOpenObjectAuditAlarm") == 0 ||
+        std::strcmp(name, "NtDeleteObjectAuditAlarm") == 0 ||
+        std::strcmp(name, "NtPrivilegeObjectAuditAlarm") == 0 ||
+        std::strcmp(name, "NtPrivilegedServiceAuditAlarm") == 0 ||
         std::strcmp(name, "NtTraceEvent") == 0) {
         if (std::strcmp(name, "NtInitializeRegistry") == 0) {
             static std::atomic<bool> s_reported{false};
@@ -479,6 +483,10 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     }
     if (std::strcmp(name, "NtGetMUIRegistryInfo") == 0) {
         return st::OBJECT_NAME_NOT_FOUND;
+    }
+    if (std::strcmp(name, "NtShutdownSystem") == 0) {
+        PN_INFO("[wp81] NtShutdownSystem(action=%u) suppressed during bring-up", arg32(r, sp, 0));
+        return st::SUCCESS;
     }
     if (std::strcmp(name, "NtMapCMFModule") == 0) {
         return 0xC0000098u;  // STATUS_FILE_INVALID (matches kernel/src/nt/system.cpp)
@@ -2174,8 +2182,27 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             arg32(r, sp, 3), arg32(r, sp, 4), arg32(r, sp, 5), arg32(r, sp, 6),
         });
     }
+    if (std::strcmp(name, "NtSetTimer2") == 0) {
+        const u32 due32 = arg32(r, sp, 1);
+        u64 due_arg = due32;
+        if (due32 && is_valid_mem32(due32, 8)) {
+            i64 due = 0;
+            std::memcpy(&due, reinterpret_cast<const void*>(static_cast<uintptr_t>(due32)), 8);
+            // Positive value well below FILETIME epoch (~1.34e17) is an absolute InterruptTime.
+            if (due > 0 && due < 10000000000000000ll) {
+                i64 delta = due - static_cast<i64>(interrupt_time_100ns());
+                if (delta < 10000) delta = 10000;  // >= 1ms floor prevents 0ms timer spin
+                auto* due64 = scratch.alloc<i64>(1);
+                if (due64) {
+                    *due64 = -delta;
+                    due_arg = reinterpret_cast<u64>(due64);
+                }
+            }
+        }
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0)), due_arg, arg32(r, sp, 2), arg32(r, sp, 3)});
+    }
     if (std::strcmp(name, "NtCancelTimer") == 0 || std::strcmp(name, "NtCancelTimer2") == 0 ||
-        std::strcmp(name, "NtSetIRTimer") == 0 || std::strcmp(name, "NtSetTimer2") == 0) {
+        std::strcmp(name, "NtSetIRTimer") == 0) {
         return call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), arg32(r, sp, 2), arg32(r, sp, 3)});
     }
     if (std::strcmp(name, "NtQueryTimer") == 0) {
@@ -2946,6 +2973,68 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             arg32(r, sp, 3),
             arg32(r, sp, 4),
             arg32(r, sp, 5),
+        });
+    }
+    if (std::strcmp(name, "NtAccessCheck") == 0) {
+        return call_nt64(name, {
+            widen_sd(arg32(r, sp, 0)),
+            expand_handle(arg32(r, sp, 1)),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+            arg32(r, sp, 5),
+            arg32(r, sp, 6),
+            arg32(r, sp, 7),
+        });
+    }
+    if (std::strcmp(name, "NtAccessCheckByType") == 0) {
+        return call_nt64(name, {
+            widen_sd(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            expand_handle(arg32(r, sp, 2)),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+            arg32(r, sp, 5),
+            arg32(r, sp, 6),
+            arg32(r, sp, 7),
+            arg32(r, sp, 8),
+            arg32(r, sp, 9),
+            arg32(r, sp, 10),
+        });
+    }
+    if (std::strcmp(name, "NtAccessCheckAndAuditAlarm") == 0) {
+        return call_nt64(name, {
+            widen_ustr(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            widen_ustr(arg32(r, sp, 2)),
+            widen_ustr(arg32(r, sp, 3)),
+            widen_sd(arg32(r, sp, 4)),
+            arg32(r, sp, 5),
+            arg32(r, sp, 6),
+            arg32(r, sp, 7),
+            arg32(r, sp, 8),
+            arg32(r, sp, 9),
+            arg32(r, sp, 10),
+        });
+    }
+    if (std::strcmp(name, "NtAccessCheckByTypeAndAuditAlarm") == 0) {
+        return call_nt64(name, {
+            widen_ustr(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            widen_ustr(arg32(r, sp, 2)),
+            widen_ustr(arg32(r, sp, 3)),
+            widen_sd(arg32(r, sp, 4)),
+            arg32(r, sp, 5),
+            arg32(r, sp, 6),
+            arg32(r, sp, 7),
+            arg32(r, sp, 8),
+            arg32(r, sp, 9),
+            arg32(r, sp, 10),
+            arg32(r, sp, 11),
+            arg32(r, sp, 12),
+            arg32(r, sp, 13),
+            arg32(r, sp, 14),
+            arg32(r, sp, 15),
         });
     }
     if (std::strcmp(name, "NtPrivilegeCheck") == 0) {
