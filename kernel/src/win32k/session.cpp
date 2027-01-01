@@ -428,7 +428,7 @@ void session_init(int w, int h, const std::string& socket, const std::vector<std
     host_main(pfd[0], pfd[1], w, h, socket, kernel_args);
 }
 
-void session_init_local() {
+void session_init_local(bool with_zygote) {
     if (fcntl(kSessionFd, F_GETFD) >= 0) {
         map_session();
         if (root()->magic == kMagic) return log_share(&root()->log);
@@ -446,6 +446,10 @@ void session_init_local() {
     r->magic = kMagic;
     log_share(&r->log);
     setenv("POCKETNT_SESSION", "1", 1);
+    if (with_zygote) {
+        budget::init();
+        zygote_start(false);
+    }
 }
 
 void session_register() {

@@ -104,8 +104,8 @@ int main(int argc, char** argv) {
         else if (a == "--log" && i + 1 < argc) log_open(argv[++i]);
         else if (a == "--system") as_system = true;
         else if (a == "--boot") g_config.phone_boot = true;
-        else if (a == "--wp81") wp81_mode = true;
-        else if (a == "--wp81-boot") { wp81_mode = true; wp81_boot = true; }
+        else if (a == "--wp81") { wp81_mode = true; kernel_args.push_back("--wp81"); }
+        else if (a == "--wp81-boot") { wp81_mode = true; wp81_boot = true; kernel_args.push_back("--wp81"); }
         else if (a == "--wp81-selftest") { wp81_mode = true; wp81_selftest = true; }
         else if (a == "--wp81-probe" && i + 1 < argc) { wp81_mode = true; wp81_probe = argv[++i]; }
         else if (a == "--host-drive") host_drive = true;
@@ -156,12 +156,23 @@ int main(int argc, char** argv) {
         for (int k = i; k < argc; ++k) probe_args.push_back(argv[k]);
         return wp81::probe_pe(root, wp81_probe, probe_args);
     }
-    if (wp81_boot) {
-        wp81::boot_wp81(root, spec, session_socket);
+    if (child && (wp81_mode || wp81::detect_root(root).is_wp81)) {
+        wp81::boot_wp81_child(root, spec);
     }
-    if (wp81_mode || wp81::detect_root(root).is_wp81) {
-        PN_INFO("[wp81] detected WP8.1 ARM32 root at %s; entering NT 6.3 bring-up mode", root.c_str());
-        wp81::boot_wp81(root, spec, session_socket);
+    if (wp81_boot || wp81_mode || wp81::detect_root(root).is_wp81) {
+        for (size_t k = 0; k + 1 < kernel_args.size(); ++k)
+            if (kernel_args[k] == "--root") kernel_args[k + 1] = root;
+        if (std::find(kernel_args.begin(), kernel_args.end(), "--root") == kernel_args.end()) {
+            kernel_args.push_back("--root");
+            kernel_args.push_back(root);
+        }
+        if (std::find(kernel_args.begin(), kernel_args.end(), "--wp81") == kernel_args.end()) {
+            kernel_args.push_back("--wp81");
+        }
+        if (!wp81_boot) {
+            PN_INFO("[wp81] detected WP8.1 ARM32 root at %s; entering NT 6.3 bring-up mode", root.c_str());
+        }
+        wp81::boot_wp81(root, spec, session_socket, kernel_args);
     }
     if (!aot_target.empty()) {
         return wow::aot_precompile_cli(root, aot_target);

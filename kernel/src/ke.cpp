@@ -1168,8 +1168,8 @@ void start() {
         Process& p = process();
         c->peb = p.peb;
         c->params = p.params;
-        c->peb32 = wow::peb32();
-        c->params32 = wow::params32();
+        c->peb32 = wow::peb32() ? wow::peb32() : p.peb32;
+        c->params32 = wow::params32() ? wow::params32() : p.params32;
         c->main_tid = p.main_tid;
         c->nt_path = sstr(p.image_path);
         c->command_line = sstr(p.command_line);

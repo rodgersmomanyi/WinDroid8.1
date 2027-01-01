@@ -8,14 +8,22 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 #include <string>
 #include <vector>
 
+#include <linux/memfd.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+
 #include "../fs.hpp"
 #include "../image.hpp"
+#include "../ke.hpp"
 #include "../log.hpp"
+#include "../object.hpp"
 #include "../vm.hpp"
 
 namespace pn::wp81 {
@@ -311,10 +319,106 @@ std::string find_sys32_file(const std::string& root_dir, const char* name) {
     return find_sys32_file_icase(root_dir, name);
 }
 
+namespace {
+
+constexpr u32 kCsrSharedSize32 = 0x10000u;
+constexpr u32 kCsrServerBase32 = 0x7E000000u;
+
+std::atomic<bool> g_csr_api_standin{false};
+std::atomic<u32> g_csr_server_base{0};
+std::atomic<u32> g_csr_static_data{0};
+std::shared_ptr<Section> g_csr_section;
+std::once_flag g_csr_once;
+
+}  // namespace
+
+bool wp81_has_api_port_standin() { return g_csr_api_standin.load(std::memory_order_relaxed); }
+u32 wp81_csr_server_base() { return g_csr_server_base.load(std::memory_order_relaxed); }
+u32 wp81_csr_static_data() { return g_csr_static_data.load(std::memory_order_relaxed); }
+
+void init_wp81_csr(u32 build, bool with_api_port_standin) {
+    if (with_api_port_standin) g_csr_api_standin.store(true, std::memory_order_relaxed);
+    std::call_once(g_csr_once, [build] {
+        auto sec = std::make_shared<Section>();
+        sec->size = kCsrSharedSize32;
+        sec->prot = PAGE_READWRITE;
+        sec->attrs = 0x08000000u;  // SEC_COMMIT
+        sec->fd = static_cast<int>(::syscall(SYS_memfd_create, "wp81-csr-shared", MFD_CLOEXEC));
+        if (sec->fd < 0 || ::ftruncate(sec->fd, static_cast<off_t>(kCsrSharedSize32)) != 0) {
+            PN_INFO("[wp81-csr] failed to allocate SharedSection memfd");
+            return;
+        }
+        void* mapped = ::mmap(nullptr, kCsrSharedSize32, PROT_READ | PROT_WRITE, MAP_SHARED, sec->fd, 0);
+        if (mapped == MAP_FAILED) {
+            PN_INFO("[wp81-csr] failed to mmap SharedSection");
+            return;
+        }
+        auto* host = static_cast<u8*>(mapped);
+        std::memset(host, 0, kCsrSharedSize32);
+
+        u32 used = 0;
+        auto alloc = [&](u32 n, u32 align = 8u) -> u32 {
+            used = round_up(used, align);
+            const u32 at = used;
+            used += n;
+            return at;
+        };
+        auto ustr32 = [&](u32 off, const std::u16string& s) {
+            const u32 bytes = static_cast<u32>(s.size() * 2);
+            const u32 at = alloc(bytes + 2, 2);
+            if (at + bytes + 2 > kCsrSharedSize32) return;
+            std::memcpy(host + at, s.data(), bytes);
+            UnicodeString32 us{
+                static_cast<u16>(bytes),
+                static_cast<u16>(bytes + 2),
+                kCsrServerBase32 + at,
+            };
+            std::memcpy(host + off, &us, sizeof(us));
+        };
+        auto put16 = [&](u32 off, u16 v) { std::memcpy(host + off, &v, 2); };
+        auto put32 = [&](u32 off, u32 v) { std::memcpy(host + off, &v, 4); };
+
+        // 32-bit PVOID ReadOnlyStaticServerData[16] (index 1 = basesrv).
+        const u32 table = alloc(16u * 4u, 8u);
+        const u32 base = alloc(0x1000u, 16u);
+        ustr32(base + 0x00u, u"C:\\Windows");
+        ustr32(base + 0x08u, u"C:\\Windows\\system32");
+        ustr32(base + 0x10u, u"\\BaseNamedObjects");
+        put16(base + 0x18u, kNtMajorWp81);
+        put16(base + 0x1Au, kNtMinorWp81);
+        put16(base + 0x1Cu, static_cast<u16>(build ? build : kDefaultBuild));
+        put16(base + 0x1Eu, 0u);
+        // Empty INIFILE_MAPPING pointer table (32-bit).
+        const u32 ini = alloc(0x20u, 16u);
+        put32(base + 0x130u, kCsrServerBase32 + ini);
+        put32(table + 4u, kCsrServerBase32 + base);
+
+        g_csr_section = sec;
+        g_csr_server_base.store(kCsrServerBase32, std::memory_order_relaxed);
+        g_csr_static_data.store(kCsrServerBase32 + table, std::memory_order_relaxed);
+
+        // Publish in local namespace under session 0/1 and root \Windows\SharedSection so both
+        // session-0 services (wininit/services) and session-1 apps find it.
+        std::shared_ptr<Object> ex;
+        for (const char16_t* path : {
+                 u"\\Windows\\SharedSection",
+                 u"\\Sessions\\0\\Windows\\SharedSection",
+                 u"\\Sessions\\1\\Windows\\SharedSection",
+             }) {
+            Namespace::get().insert(path, sec, ex);
+        }
+        PN_INFO("[wp81-csr] initialized 32-bit SharedSection at server base 0x%08x (build=%u, standin=%d)",
+                kCsrServerBase32, build ? build : kDefaultBuild, wp81_has_api_port_standin() ? 1 : 0);
+    });
+}
+
 NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
                           const std::u16string& image_path, const std::u16string& cmdline,
                           u32& peb_out, u32& teb_out, u32& stack_top_out,
-                          const std::string& root_dir) {
+                          const std::string& root_dir,
+                          const std::u16string& cwd_override,
+                          const std::u16string& env_override,
+                          u32 std_in, u32 std_out, u32 std_err, u32 console_h) {
     if (!root_dir.empty()) g_wp81_root = root_dir;
 
     u32 meta_base = 0;
@@ -328,12 +432,16 @@ NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
     // copy it onto the process heap and call NtFreeVirtualMemory(MEM_RELEASE) on the original!
     // All embedded UNICODE_STRING buffers live inside [params_addr + 0x2B0, params_addr + Length)
     // so relative pointer rebasing during heap relocation lands inside the copied block.
+    const u32 extra_bytes = static_cast<u32>(
+        (image_path.size() + cmdline.size() + cwd_override.size() + 256u) * 2u);
+    const u32 params_alloc = round_up(std::max<u32>(0x4000u, 0x400u + extra_bytes), 4096u);
     u32 params_addr = 0;
-    s = alloc_guest32(params_addr, 0x4000, PAGE_READWRITE);
+    s = alloc_guest32(params_addr, params_alloc, PAGE_READWRITE);
     if (!nt_success(s)) return s;
 
+    const u32 env_alloc = round_up(std::max<u32>(0x1000u, static_cast<u32>((env_override.size() + 4u) * 2u)), 4096u);
     u32 env_addr = 0;
-    s = alloc_guest32(env_addr, 0x1000, PAGE_READWRITE);
+    s = alloc_guest32(env_addr, env_alloc, PAGE_READWRITE);
     if (!nt_success(s)) return s;
 
     u32 stack_base = 0;
@@ -398,12 +506,18 @@ NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
     }
 
     auto* params = reinterpret_cast<RtlUserProcessParameters32*>(static_cast<uintptr_t>(params_addr));
-    std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(params_addr)), 0, 0x4000);
+    std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(params_addr)), 0, params_alloc);
     params->Flags = 1;  // RTL_USER_PROCESS_PARAMETERS_NORMALIZED
+    params->ConsoleHandle = console_h;
+    params->StandardInput = std_in;
+    params->StandardOutput = std_out;
+    params->StandardError = std_err;
 
-    const std::u16string cur_dir = u"C:\\Windows\\System32\\";
+    std::u16string cur_dir = cwd_override.empty() ? u"C:\\Windows\\System32\\" : cwd_override;
+    if (!cur_dir.empty() && cur_dir.back() != u'\\') cur_dir.push_back(u'\\');
     const std::u16string dll_path = u"C:\\Windows\\System32";
-    const std::u16string win_title = u"smss.exe";
+    const size_t slash = image_path.find_last_of(u"\\/");
+    const std::u16string win_title = (slash == std::u16string::npos) ? image_path : image_path.substr(slash + 1);
     u32 sptr = params_addr + 0x2B0;
     write_ustring32(params_addr + offsetof(RtlUserProcessParameters32, CurrentDirectoryDosPath), sptr, cur_dir);
     sptr = (sptr + static_cast<u32>((cur_dir.size() + 2) * 2) + 7u) & ~7u;
@@ -420,22 +534,32 @@ NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
     params->MaximumLength = params_total;
 
     // Double-NUL-terminated UTF-16 initial environment block (independent allocation)
-    std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(env_addr)), 0, 0x1000);
-    static const char16_t* kEnvVars[] = {
-        u"SystemRoot=C:\\Windows",
-        u"SystemDrive=C:",
-        u"windir=C:\\Windows",
-        u"Path=C:\\Windows\\System32;C:\\Windows",
-    };
+    std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(env_addr)), 0, env_alloc);
     u32 eptr = env_addr;
-    for (const char16_t* kv : kEnvVars) {
-        size_t len = 0;
-        while (kv[len]) ++len;
-        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(eptr)), kv, (len + 1) * 2);
-        eptr += static_cast<u32>((len + 1) * 2);
+    if (!env_override.empty()) {
+        const u32 bytes = static_cast<u32>(env_override.size() * 2u);
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(eptr)), env_override.data(), bytes);
+        eptr += bytes;
+        if (env_override.size() < 2 || env_override[env_override.size() - 1] != 0 || env_override[env_override.size() - 2] != 0) {
+            put_u16(eptr, 0);
+            eptr += 2;
+        }
+    } else {
+        static const char16_t* kEnvVars[] = {
+            u"SystemRoot=C:\\Windows",
+            u"SystemDrive=C:",
+            u"windir=C:\\Windows",
+            u"Path=C:\\Windows\\System32;C:\\Windows",
+        };
+        for (const char16_t* kv : kEnvVars) {
+            size_t len = 0;
+            while (kv[len]) ++len;
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(eptr)), kv, (len + 1) * 2);
+            eptr += static_cast<u32>((len + 1) * 2);
+        }
+        put_u16(eptr, 0);
+        eptr += 2;
     }
-    put_u16(eptr, 0);
-    eptr += 2;
     params->Environment = env_addr;
     put_u32(params_addr + 0x290, eptr - env_addr);  // EnvironmentSize
 

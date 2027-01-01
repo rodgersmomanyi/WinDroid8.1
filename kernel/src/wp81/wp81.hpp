@@ -235,6 +235,10 @@ int run_arm32_loop(Arm32State& st, u64 max_syscalls = 0);
 // ---- Process & PE32 ARMNT loader (process32.cpp) ----------------------------------------------
 
 NTSTATUS setup_wp81_kusd(u32 build);
+void init_wp81_csr(u32 build, bool with_api_port_standin);
+bool wp81_has_api_port_standin();
+u32 wp81_csr_server_base();
+u32 wp81_csr_static_data();
 NTSTATUS map_pe32_armnt(const std::string& host_path, u32& base_out, ImageInfo& info_out);
 NTSTATUS alloc_guest32(u32& base, u32 size, u32 prot);
 u32 load_file_guest32_ro(const std::string& path, u32* size_out = nullptr);
@@ -243,15 +247,24 @@ void set_wp81_root_dir(const std::string& root_dir);
 NTSTATUS setup_peb_teb_32(u32 image_base, const ImageInfo& img, u32 build,
                           const std::u16string& image_path, const std::u16string& cmdline,
                           u32& peb_out, u32& teb_out, u32& stack_top_out,
-                          const std::string& root_dir = {});
+                          const std::string& root_dir = {},
+                          const std::u16string& cwd_override = {},
+                          const std::u16string& env_override = {},
+                          u32 std_in = 0, u32 std_out = 0, u32 std_err = 0, u32 console_h = 0);
 
-// ---- Entry points & threading (boot81.cpp) ----------------------------------------------------
+// ---- Entry points, threading & multi-process (boot81.cpp) -------------------------------------
 
 void set_runtime_entry_info(u32 ntdll_base, u32 ldr_init_thunk, u32 rtl_user_thread_start, u32 peb32);
 NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserve, u32 create_flags, u64* handle_out);
+NTSTATUS spawn_wp81_child(u32 paccess, u32 taccess, u32 pflags, u32 tflags,
+                          u32 pp_addr, u32 ci_addr, u32 al_addr,
+                          u32 p_out_addr, u32 t_out_addr);
 
 int run_selftest();
 int probe_pe(const std::string& root_dir, const std::string& pe_path, const std::vector<std::string>& args);
-[[noreturn]] void boot_wp81(const std::string& root_dir, const BootSpec& spec, const std::string& session_socket = {});
+[[noreturn]] void boot_wp81(const std::string& root_dir, const BootSpec& spec,
+                            const std::string& session_socket = {},
+                            const std::vector<std::string>& kernel_args = {});
+[[noreturn]] void boot_wp81_child(const std::string& root_dir, const BootSpec& spec);
 
 }  // namespace pn::wp81

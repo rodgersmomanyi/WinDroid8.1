@@ -18,7 +18,9 @@
 
 #include "../fs.hpp"
 #include "../image.hpp"
+#include "../ke.hpp"
 #include "../log.hpp"
+#include "../nt/alpc.hpp"
 #include "../object.hpp"
 #include "../syscall.hpp"
 #include "../thread.hpp"
@@ -166,7 +168,7 @@ u64 now_qpc_100ns() {
 struct ThunkScratch {
     u8* base = nullptr;
     size_t used = 0;
-    static constexpr size_t kSize = 0x10000;
+    static constexpr size_t kSize = 0x20000;
     void reset() {
         if (!base) {
             u32 addr = 0;
@@ -803,10 +805,13 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     }
 
     if (std::strcmp(name, "NtQueryInformationProcess") == 0) {
+        const u32 h32 = arg32(r, sp, 0);
         const u32 cls = arg32(r, sp, 1);
         const u32 buf = arg32(r, sp, 2);
         const u32 len = arg32(r, sp, 3);
         const u32 ret_ptr = arg32(r, sp, 4);
+        const u64 h64 = (h32 >= 0xFFFFFFF0u) ? static_cast<u64>(static_cast<i64>(static_cast<i32>(h32))) : static_cast<u64>(h32);
+        auto rp = remote_process(h64);
         auto put_u32_info = [&](u32 val) -> NTSTATUS {
             if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 4);
             if (len < 4 || !is_writable_mem32(buf, 4)) return st::INFO_LENGTH_MISMATCH;
@@ -828,6 +833,35 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(us.Buffer + s.size() * 2)), &nul, 2);
             return st::SUCCESS;
         };
+        if (rp) {
+            std::unique_lock lk(wait_mutex());
+            const u32 exit_st = rp->status();
+            lk.unlock();
+            switch (cls) {
+                case 0x00: {
+                    u32 pbi[6] = {
+                        exit_st,
+                        static_cast<u32>(rp->peb32 ? rp->peb32 : rp->peb),
+                        1u, 8u,
+                        static_cast<u32>(rp->pid),
+                        static_cast<u32>(rp->cell ? rp->cell->parent : process().pid),
+                    };
+                    if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 24);
+                    if (len < 24 || !is_writable_mem32(buf, 24)) return st::INFO_LENGTH_MISMATCH;
+                    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), pbi, sizeof(pbi));
+                    return st::SUCCESS;
+                }
+                case 0x18: return put_u32_info(0);
+                case 0x1A: return put_u32_info(0);
+                case 0x1B: return put_ustr32_info(device_path(rp->image_path));
+                case 0x2B: {
+                    const std::u16string& ip = rp->image_path;
+                    return put_ustr32_info(ip.rfind(u"\\??\\", 0) == 0 ? ip.substr(4) : ip);
+                }
+                case 0x3C: return put_ustr32_info(rp->command_line);
+                default: break;
+            }
+        }
         switch (cls) {
             case 0x00: {  // ProcessBasicInformation32 (24 bytes, or 32 bytes for ExtendedBasic)
                 const u32 pid = static_cast<u32>(getpid());
@@ -1086,12 +1120,32 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     }
     if (std::strcmp(name, "NtOpenSection") == 0) {
         const u32 h_ptr = arg32(r, sp, 0);
+        const u32 oa_addr = arg32(r, sp, 2);
+        if (g_verbose >= 1 && oa_addr && is_valid_mem32(oa_addr, sizeof(ObjectAttributes32))) {
+            ObjectAttributes32 oa{};
+            std::memcpy(&oa, reinterpret_cast<const void*>(static_cast<uintptr_t>(oa_addr)), sizeof(oa));
+            std::string object_name = "(unnamed)";
+            if (oa.ObjectName && is_valid_mem32(oa.ObjectName, sizeof(UnicodeString32))) {
+                UnicodeString32 us{};
+                std::memcpy(&us, reinterpret_cast<const void*>(static_cast<uintptr_t>(oa.ObjectName)), sizeof(us));
+                if (us.Buffer && us.Length && !(us.Length & 1u) && is_valid_mem32(us.Buffer, us.Length)) {
+                    object_name.clear();
+                    const auto* chars = reinterpret_cast<const u16*>(static_cast<uintptr_t>(us.Buffer));
+                    for (u32 i = 0; i < us.Length / 2 && i < 512; ++i) {
+                        object_name.push_back(chars[i] >= 32 && chars[i] < 128 ? static_cast<char>(chars[i]) : '?');
+                    }
+                }
+            }
+            std::fprintf(stderr, "[wp81] NtOpenSection name=\"%s\" access=0x%08x attrs=0x%08x\n",
+                         object_name.c_str(), arg32(r, sp, 1), oa.Attributes);
+            std::fflush(stderr);
+        }
         auto* h64 = scratch.alloc<u64>(1);
         if (!h64) return st::NO_MEMORY;
         NTSTATUS s = call_nt64("NtOpenSection", {
             reinterpret_cast<u64>(h64),
             arg32(r, sp, 1),
-            widen_oa(arg32(r, sp, 2)),
+            widen_oa(oa_addr),
         });
         if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
         return s;
@@ -1425,9 +1479,12 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         std::strcmp(name, "NtCreatePagingFile") == 0 ||
         std::strcmp(name, "NtSerializeBoot") == 0 ||
         std::strcmp(name, "NtSetSystemInformation") == 0 ||
-        std::strcmp(name, "NtAlpcDisconnectPort") == 0 ||
-        std::strcmp(name, "NtAlpcCancelMessage") == 0 ||
-        std::strcmp(name, "NtAlpcImpersonateClientOfPort") == 0) {
+        std::strcmp(name, "NtSetDefaultHardErrorPort") == 0 ||
+        std::strcmp(name, "NtRegisterThreadTerminatePort") == 0 ||
+        std::strcmp(name, "NtAlpcDeletePortSection") == 0 ||
+        std::strcmp(name, "NtAlpcDeleteResourceReserve") == 0 ||
+        std::strcmp(name, "NtAlpcDeleteSecurityContext") == 0 ||
+        std::strcmp(name, "NtAlpcRevokeSecurityContext") == 0) {
         return st::SUCCESS;
     }
     if (std::strcmp(name, "NtDeleteFile") == 0) {
@@ -1782,6 +1839,100 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         if (nt_success(s) && h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(h));
         return s;
     }
+    // Shared 32<->64 LPC/ALPC helpers.
+    constexpr u32 kLpc32Header = 0x18;
+    constexpr u32 kLpc64Header = 0x28;
+    constexpr u32 kAlpcFrom32 = 0x80000000u;
+
+    auto read_ustr32_str = [&](u32 us_addr) -> std::u16string {
+        if (!us_addr || !is_valid_mem32(us_addr, sizeof(UnicodeString32))) return {};
+        UnicodeString32 us{};
+        std::memcpy(&us, reinterpret_cast<const void*>(static_cast<uintptr_t>(us_addr)), sizeof(us));
+        if (!us.Buffer || !us.Length || (us.Length & 1u) || !is_valid_mem32(us.Buffer, us.Length)) return {};
+        return std::u16string(reinterpret_cast<const char16_t*>(static_cast<uintptr_t>(us.Buffer)), us.Length / 2);
+    };
+
+    auto widen_port_attrs = [&](u32 pa32) -> u64 {
+        if (!pa32 || !is_valid_mem32(pa32, 0x2C)) return 0;
+        // ALPC_PORT_ATTRIBUTES (32-bit: 0x2C bytes) -> 64-bit (0x48 bytes):
+        // +0x00 Flags(u32), +0x04 SecurityQos(12B), +0x10 MaxMessageLength(u32->u64),
+        // +0x14 MemoryBandwidth(u32->u64), +0x18 MaxPoolUsage(u32->u64), +0x1C MaxSectionSize(u32->u64),
+        // +0x20 MaxViewSize(u32->u64), +0x24 MaxTotalSectionSize(u32->u64), +0x28 DupObjectTypes(u32), +0x2C Reserved(u32)
+        auto* pa64 = scratch.alloc<u8>(0x48);
+        if (!pa64) return 0;
+        std::memcpy(pa64, reinterpret_cast<const void*>(static_cast<uintptr_t>(pa32)), 16);
+        auto put64 = [&](u32 off, u64 v) { std::memcpy(pa64 + off, &v, 8); };
+        auto put32 = [&](u32 off, u32 v) { std::memcpy(pa64 + off, &v, 4); };
+        put64(0x10, read_u32(pa32 + 0x10));
+        put64(0x18, read_u32(pa32 + 0x14));
+        put64(0x20, read_u32(pa32 + 0x18));
+        put64(0x28, read_u32(pa32 + 0x1C));
+        put64(0x30, read_u32(pa32 + 0x20));
+        put64(0x38, read_u32(pa32 + 0x24));
+        put32(0x40, read_u32(pa32 + 0x28));
+        put32(0x44, is_valid_mem32(pa32 + 0x2C, 4) ? read_u32(pa32 + 0x2C) : 0);
+        return reinterpret_cast<u64>(pa64);
+    };
+
+    auto widen_lpc_msg = [&](u32 guest, u32 max_cap = 0x10000u) -> u8* {
+        if (!guest || !is_valid_mem32(guest, kLpc32Header)) return nullptr;
+        u16 data_length = 0, total_length = 0;
+        std::memcpy(&data_length, reinterpret_cast<const void*>(static_cast<uintptr_t>(guest)), 2);
+        std::memcpy(&total_length, reinterpret_cast<const void*>(static_cast<uintptr_t>(guest + 2)), 2);
+        const u32 capacity = std::min<u32>(max_cap, std::max<u32>(kLpc32Header, total_length));
+        if (!is_valid_mem32(guest, capacity)) return nullptr;
+        const u32 payload = capacity - kLpc32Header;
+        auto* native = scratch.alloc<u8>(kLpc64Header + payload);
+        if (!native) return nullptr;
+        std::memcpy(native, reinterpret_cast<const void*>(static_cast<uintptr_t>(guest)), 8);
+        const u16 total64 = static_cast<u16>(std::min<u32>(0xFFFFu, kLpc64Header + payload));
+        const u16 dlen = static_cast<u16>(std::min<u32>(payload, data_length));
+        std::memcpy(native + 0, &dlen, 2);
+        std::memcpy(native + 2, &total64, 2);
+        const u64 pid64 = read_u32(guest + 8);
+        const u64 tid64 = read_u32(guest + 12);
+        const u64 msg_id64 = read_u32(guest + 16);
+        const u64 cb_id64 = read_u32(guest + 20);
+        std::memcpy(native + 8, &pid64, 8);
+        std::memcpy(native + 16, &tid64, 8);
+        std::memcpy(native + 0x18, &msg_id64, 8);
+        std::memcpy(native + 0x20, &cb_id64, 8);
+        if (payload) {
+            std::memcpy(native + kLpc64Header,
+                        reinterpret_cast<const void*>(static_cast<uintptr_t>(guest + kLpc32Header)), payload);
+        }
+        return native;
+    };
+
+    auto narrow_lpc_msg = [&](u32 guest, const u8* native, u32 capacity) {
+        if (!guest || !native || capacity < kLpc32Header || !is_writable_mem32(guest, kLpc32Header)) return;
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(guest)), native, 8);
+        u64 pid64 = 0, tid64 = 0, msg_id64 = 0, cb_id64 = 0;
+        std::memcpy(&pid64, native + 8, 8);
+        std::memcpy(&tid64, native + 16, 8);
+        std::memcpy(&msg_id64, native + 0x18, 8);
+        std::memcpy(&cb_id64, native + 0x20, 8);
+        write_u32(guest + 8, static_cast<u32>(pid64));
+        write_u32(guest + 12, static_cast<u32>(tid64));
+        write_u32(guest + 16, static_cast<u32>(msg_id64));
+        write_u32(guest + 20, static_cast<u32>(cb_id64));
+        u16 total64 = 0, dlen64 = 0;
+        std::memcpy(&dlen64, native + 0, 2);
+        std::memcpy(&total64, native + 2, 2);
+        u32 payload = total64 >= kLpc64Header ? static_cast<u32>(total64 - kLpc64Header) : 0u;
+        payload = std::min<u32>(payload, capacity - kLpc32Header);
+        if (payload && is_writable_mem32(guest + kLpc32Header, payload)) {
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(guest + kLpc32Header)),
+                        native + kLpc64Header, payload);
+        } else if (payload) {
+            payload = 0;
+        }
+        const u16 dlen32 = static_cast<u16>(std::min<u32>(payload, dlen64));
+        const u16 total32 = static_cast<u16>(kLpc32Header + payload);
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(guest + 0)), &dlen32, 2);
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(guest + 2)), &total32, 2);
+    };
+
     if (std::strcmp(name, "NtCreatePort") == 0 || std::strcmp(name, "NtCreateWaitablePort") == 0) {
         const u32 h_ptr = arg32(r, sp, 0);
         auto* h64 = scratch.alloc<u64>(1);
@@ -1796,6 +1947,104 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
         return s;
     }
+    if (std::strcmp(name, "NtConnectPort") == 0 || std::strcmp(name, "NtSecureConnectPort") == 0) {
+        const bool is_sec = std::strcmp(name, "NtSecureConnectPort") == 0;
+        const u32 h_ptr = arg32(r, sp, 0);
+        const std::u16string port_name = read_ustr32_str(arg32(r, sp, 1));
+        const u32 max_msg_ptr = arg32(r, sp, is_sec ? 6 : 5);
+        const u32 info_ptr = arg32(r, sp, is_sec ? 7 : 6);
+        const u32 info_len_ptr = arg32(r, sp, is_sec ? 8 : 7);
+
+        // Stand-in for standalone --wp81-probe of Win32 binaries (WININIT/SERVICES) when CSRSS isn't running.
+        const std::u16string upper = upcase(port_name);
+        const bool is_csr_api = (upper == u"\\WINDOWS\\APIPORT" ||
+                                 upper == u"\\SESSIONS\\0\\WINDOWS\\APIPORT" ||
+                                 upper == u"\\SESSIONS\\1\\WINDOWS\\APIPORT");
+        if (is_csr_api && wp81_has_api_port_standin()) {
+            ke::Guard g;
+            if (!ke::find_name(port_name)) {
+                auto p = std::make_shared<PortObject>(nullptr);
+                if (max_msg_ptr && is_writable_mem32(max_msg_ptr, 4)) write_u32(max_msg_ptr, 0x3B8u);
+                if (info_ptr && info_len_ptr && is_valid_mem32(info_len_ptr, 4)) {
+                    const u32 ilen = read_u32(info_len_ptr);
+                    if (ilen && is_writable_mem32(info_ptr, ilen)) {
+                        std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(info_ptr)), 0, ilen);
+                        if (ilen >= 0x0C) {
+                            write_u32(info_ptr + 0x00, wp81_csr_server_base());
+                            write_u32(info_ptr + 0x04, wp81_csr_static_data());
+                            write_u32(info_ptr + 0x08, 0);
+                        }
+                        if (ilen >= 0x20) write_u32(info_ptr + 0x1C, 0x1F0u);
+                    }
+                }
+                if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(handles().insert(p, 0x1F0001u)));
+                return st::SUCCESS;
+            }
+        }
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64("NtConnectPort", {
+            reinterpret_cast<u64>(h64),
+            widen_ustr(arg32(r, sp, 1)),
+            arg32(r, sp, 2),
+            0,  // ClientView (shared views handled in CSR stand-in path)
+            0,  // ServerView
+            max_msg_ptr,
+            info_ptr,
+            info_len_ptr,
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtListenPort") == 0) {
+        const u32 recv32 = arg32(r, sp, 1);
+        auto* recv64 = scratch.alloc<u8>(0xFFFF);
+        if (!recv64) return st::NO_MEMORY;
+        const u32 cap = std::clamp<u32>(alpc_max_message(expand_handle(arg32(r, sp, 0))), kLpc32Header, 0x4000u);
+        NTSTATUS s = call_nt64(name, {expand_handle(arg32(r, sp, 0)), reinterpret_cast<u64>(recv64)});
+        if (nt_success(s)) narrow_lpc_msg(recv32, recv64, cap);
+        return s;
+    }
+    if (std::strcmp(name, "NtAcceptConnectPort") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        u8* req64 = widen_lpc_msg(arg32(r, sp, 2));
+        if (!req64) return st::ACCESS_VIOLATION;
+        NTSTATUS s = call_nt64(name, {
+            reinterpret_cast<u64>(h64),
+            arg32(r, sp, 1),
+            reinterpret_cast<u64>(req64),
+            arg32(r, sp, 3),
+            0,
+            0,
+        });
+        if (nt_success(s) && h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtCompleteConnectPort") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0))});
+    }
+    if (std::strcmp(name, "NtReplyPort") == 0 || std::strcmp(name, "NtRequestPort") == 0) {
+        u8* msg64 = widen_lpc_msg(arg32(r, sp, 1));
+        if (!msg64) return st::ACCESS_VIOLATION;
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0)), reinterpret_cast<u64>(msg64)});
+    }
+    if (std::strcmp(name, "NtRequestWaitReplyPort") == 0) {
+        const u64 port = expand_handle(arg32(r, sp, 0));
+        u8* req64 = widen_lpc_msg(arg32(r, sp, 1));
+        const u32 rep32 = arg32(r, sp, 2);
+        auto* rep64 = scratch.alloc<u8>(0xFFFF);
+        if (!req64 || !rep64) return st::ACCESS_VIOLATION;
+        const u32 cap = std::clamp<u32>(alpc_max_message(port), kLpc32Header, 0x4000u);
+        NTSTATUS s = call_nt64(name, {port, reinterpret_cast<u64>(req64), reinterpret_cast<u64>(rep64)});
+        if (nt_success(s)) narrow_lpc_msg(rep32, rep64, cap);
+        return s;
+    }
+    if (std::strcmp(name, "NtImpersonateClientOfPort") == 0 || std::strcmp(name, "NtAlpcImpersonateClientOfPort") == 0) {
+        u8* msg64 = arg32(r, sp, 1) ? widen_lpc_msg(arg32(r, sp, 1)) : nullptr;
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0)), reinterpret_cast<u64>(msg64), arg32(r, sp, 2)});
+    }
     if (std::strcmp(name, "NtAlpcCreatePort") == 0) {
         const u32 h_ptr = arg32(r, sp, 0);
         auto* h64 = scratch.alloc<u64>(1);
@@ -1803,7 +2052,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         NTSTATUS s = call_nt64(name, {
             reinterpret_cast<u64>(h64),
             widen_oa(arg32(r, sp, 1)),
-            arg32(r, sp, 2),
+            widen_port_attrs(arg32(r, sp, 2)),
         });
         if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
         if (nt_success(s)) {
@@ -1813,6 +2062,12 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             }
         }
         return s;
+    }
+    if (std::strcmp(name, "NtAlpcDisconnectPort") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1)});
+    }
+    if (std::strcmp(name, "NtAlpcCancelMessage") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1) | 4u, arg32(r, sp, 2)});
     }
     if (std::strcmp(name, "NtAlpcSetInformation") == 0) {
         const u64 port = expand_handle(arg32(r, sp, 0));
@@ -1841,25 +2096,170 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), arg32(r, sp, 2), arg32(r, sp, 3), arg32(r, sp, 4),
         });
     }
+    if (std::strcmp(name, "NtAlpcQueryInformationMessage") == 0) {
+        u8* msg64 = widen_lpc_msg(arg32(r, sp, 1));
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)), reinterpret_cast<u64>(msg64),
+            arg32(r, sp, 2), arg32(r, sp, 3), arg32(r, sp, 4), arg32(r, sp, 5),
+        });
+    }
     if (std::strcmp(name, "NtAlpcConnectPort") == 0 || std::strcmp(name, "NtAlpcConnectPortEx") == 0) {
         const u32 h_ptr = arg32(r, sp, 0);
+        const u32 len_ptr32 = arg32(r, sp, 7);
         auto* h64 = scratch.alloc<u64>(1);
-        if (!h64) return st::NO_MEMORY;
+        auto* len64 = scratch.alloc<u64>(1);
+        if (!h64 || !len64) return st::NO_MEMORY;
+        if (len_ptr32 && is_valid_mem32(len_ptr32, 4)) *len64 = read_u32(len_ptr32);
         const bool is_ex = std::strcmp(name, "NtAlpcConnectPortEx") == 0;
+        const u32 flags = arg32(r, sp, 4) | kAlpcFrom32;
         NTSTATUS s = call_nt64(name, {
             reinterpret_cast<u64>(h64),
             is_ex ? widen_oa(arg32(r, sp, 1)) : widen_ustr(arg32(r, sp, 1)),
             widen_oa(arg32(r, sp, 2)),
-            arg32(r, sp, 3),
-            arg32(r, sp, 4),
+            widen_port_attrs(arg32(r, sp, 3)),
+            flags,
             arg32(r, sp, 5),
             arg32(r, sp, 6),
-            arg32(r, sp, 7),
+            len_ptr32 ? reinterpret_cast<u64>(len64) : 0,
             arg32(r, sp, 8),
             arg32(r, sp, 9),
             arg32(r, sp, 10),
         });
+        if (len_ptr32 && is_writable_mem32(len_ptr32, 4)) write_u32(len_ptr32, static_cast<u32>(*len64));
         if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtAlpcAcceptConnectPort") == 0) {
+        return call_nt64(name, {
+            arg32(r, sp, 0),
+            expand_handle(arg32(r, sp, 1)),
+            arg32(r, sp, 2) | kAlpcFrom32,
+            widen_oa(arg32(r, sp, 3)),
+            widen_port_attrs(arg32(r, sp, 4)),
+            arg32(r, sp, 5),
+            arg32(r, sp, 6),
+            arg32(r, sp, 7),
+            arg32(r, sp, 8),
+        });
+    }
+    if (std::strcmp(name, "NtAlpcSendWaitReceivePort") == 0) {
+        const u32 len_ptr32 = arg32(r, sp, 5);
+        auto* len64 = scratch.alloc<u64>(1);
+        if (!len64) return st::NO_MEMORY;
+        if (len_ptr32 && is_valid_mem32(len_ptr32, 4)) *len64 = read_u32(len_ptr32);
+        NTSTATUS s = call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            arg32(r, sp, 1) | kAlpcFrom32,
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+            len_ptr32 ? reinterpret_cast<u64>(len64) : 0,
+            arg32(r, sp, 6),
+            arg32(r, sp, 7),
+        });
+        if (len_ptr32 && is_writable_mem32(len_ptr32, 4)) write_u32(len_ptr32, static_cast<u32>(*len64));
+        return s;
+    }
+    if (std::strcmp(name, "NtAlpcCreatePortSection") == 0) {
+        const u32 out_sec32 = arg32(r, sp, 4);
+        const u32 out_sz32 = arg32(r, sp, 5);
+        auto* sec64 = scratch.alloc<u64>(1);
+        auto* sz64 = scratch.alloc<u64>(1);
+        if (!sec64 || !sz64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            expand_handle(arg32(r, sp, 2)),
+            arg32(r, sp, 3),
+            reinterpret_cast<u64>(sec64),
+            reinterpret_cast<u64>(sz64),
+        });
+        if (nt_success(s)) {
+            if (out_sec32 && is_writable_mem32(out_sec32, 4)) write_u32(out_sec32, static_cast<u32>(*sec64));
+            if (out_sz32 && is_writable_mem32(out_sz32, 4)) write_u32(out_sz32, static_cast<u32>(*sz64));
+        }
+        return s;
+    }
+    if (std::strcmp(name, "NtAlpcCreateSectionView") == 0) {
+        // Pure-ARM32 WP8.1 processes cannot address kSessionBase (0x3000000000).
+        // Returning STATUS_NOT_SUPPORTED cleanly forces inline ALPC messages instead of truncating pointers.
+        return st::NOT_SUPPORTED;
+    }
+    if (std::strcmp(name, "NtAlpcDeleteSectionView") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), arg32(r, sp, 2)});
+    }
+    if (std::strcmp(name, "NtAlpcCreateResourceReserve") == 0) {
+        const u32 id32 = arg32(r, sp, 3);
+        auto* id64 = scratch.alloc<u64>(1);
+        if (!id64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), arg32(r, sp, 2), reinterpret_cast<u64>(id64),
+        });
+        if (nt_success(s) && id32 && is_writable_mem32(id32, 4)) write_u32(id32, static_cast<u32>(*id64));
+        return s;
+    }
+    if (std::strcmp(name, "NtAlpcCreateSecurityContext") == 0) {
+        const u32 attr32 = arg32(r, sp, 2);
+        if (!attr32 || !is_writable_mem32(attr32, 0x0C)) return st::ACCESS_VIOLATION;
+        auto* attr64 = scratch.alloc<u64>(3);
+        if (!attr64) return st::NO_MEMORY;
+        attr64[0] = read_u32(attr32 + 0);
+        attr64[1] = read_u32(attr32 + 4);
+        attr64[2] = read_u32(attr32 + 8);
+        NTSTATUS s = call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1), reinterpret_cast<u64>(attr64)});
+        if (nt_success(s)) write_u32(attr32 + 8, static_cast<u32>(attr64[2]));
+        return s;
+    }
+    if (std::strcmp(name, "NtAlpcOpenSenderProcess") == 0 || std::strcmp(name, "NtAlpcOpenSenderThread") == 0) {
+        const u32 h_ptr = arg32(r, sp, 0);
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        NTSTATUS s = call_nt64(name, {
+            reinterpret_cast<u64>(h64),
+            expand_handle(arg32(r, sp, 1)),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3) | kAlpcFrom32,
+            arg32(r, sp, 4),
+            widen_oa(arg32(r, sp, 5)),
+        });
+        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        return s;
+    }
+    if (std::strcmp(name, "NtReplyWaitReceivePort") == 0 || std::strcmp(name, "NtReplyWaitReceivePortEx") == 0) {
+        const u64 port = expand_handle(arg32(r, sp, 0));
+        const u32 context32 = arg32(r, sp, 1);
+        const u32 reply32 = arg32(r, sp, 2);
+        const u32 receive32 = arg32(r, sp, 3);
+        const bool is_ex = std::strcmp(name, "NtReplyWaitReceivePortEx") == 0;
+        const u32 timeout32 = is_ex ? arg32(r, sp, 4) : 0;
+        if (timeout32 && !is_valid_mem32(timeout32, 8)) return st::ACCESS_VIOLATION;
+        auto* context64 = scratch.alloc<u64>(1);
+        if (!context64) return st::NO_MEMORY;
+        u8* reply64 = nullptr;
+        if (reply32) {
+            reply64 = widen_lpc_msg(reply32);
+            if (!reply64) return st::ACCESS_VIOLATION;
+        }
+        u8* receive64 = nullptr;
+        u32 receive_capacity = 0;
+        if (receive32) {
+            if (!is_writable_mem32(receive32, kLpc32Header)) return st::ACCESS_VIOLATION;
+            const u32 max_msg = alpc_max_message(port);
+            receive_capacity = max_msg ? std::clamp<u32>(max_msg, kLpc32Header, 0x4000u) : 0x400u;
+            receive64 = scratch.alloc<u8>(0xFFFF);
+            if (!receive64) return st::NO_MEMORY;
+        }
+        NTSTATUS s = call_nt64(name, {
+            port,
+            context32 ? reinterpret_cast<u64>(context64) : 0,
+            reinterpret_cast<u64>(reply64),
+            reinterpret_cast<u64>(receive64),
+            timeout32,
+        });
+        if (nt_success(s)) {
+            if (context32 && is_writable_mem32(context32, 4)) write_u32(context32, static_cast<u32>(*context64));
+            if (receive32 && receive64) narrow_lpc_msg(receive32, receive64, receive_capacity);
+        }
         return s;
     }
     if (std::strcmp(name, "NtCreateProcessEx") == 0 || std::strcmp(name, "NtCreateProcess") == 0) {
@@ -1940,38 +2340,21 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         });
     }
     if (std::strcmp(name, "NtCreateUserProcess") == 0) {
-        // Log the exact 32-bit child executable and command line SMSS.EXE is attempting to launch!
+        const u32 p_out = arg32(r, sp, 0);
+        const u32 t_out = arg32(r, sp, 1);
+        const u32 paccess = arg32(r, sp, 2);
+        const u32 taccess = arg32(r, sp, 3);
+        const u32 pflags = arg32(r, sp, 6);
+        const u32 tflags = arg32(r, sp, 7);
         const u32 pp_addr = arg32(r, sp, 8);
-        std::string img_str = "(unknown)", cmd_str;
-        auto read_u32_str = [&](u32 us_addr) -> std::string {
-            if (!us_addr || !is_valid_mem32(us_addr, sizeof(UnicodeString32))) return {};
-            UnicodeString32 us{};
-            std::memcpy(&us, reinterpret_cast<const void*>(static_cast<uintptr_t>(us_addr)), sizeof(us));
-            std::string out;
-            if (us.Buffer && us.Length && is_valid_mem32(us.Buffer, us.Length)) {
-                const auto* w = reinterpret_cast<const u16*>(static_cast<uintptr_t>(us.Buffer));
-                for (u32 i = 0; i < us.Length / 2 && i < 256; ++i) {
-                    out.push_back(w[i] >= 32 && w[i] < 128 ? static_cast<char>(w[i]) : '?');
-                }
-            }
-            return out;
-        };
-        if (pp_addr && is_valid_mem32(pp_addr, sizeof(RtlUserProcessParameters32))) {
-            img_str = read_u32_str(pp_addr + offsetof(RtlUserProcessParameters32, ImagePathName));
-            cmd_str = read_u32_str(pp_addr + offsetof(RtlUserProcessParameters32, CommandLine));
-        }
-        PN_INFO("[wp81-spawn] NtCreateUserProcess image=\"%s\" cmd=\"%s\"", img_str.c_str(), cmd_str.c_str());
-        {
-            static std::atomic<bool> s_reported{false};
-            if (!s_reported.exchange(true)) {
-                notify_boot_status("SMSS.EXE LIVE", "BOOTEXECUTE: BOOTPREP.EXE");
-            }
-        }
+        const u32 ci_addr = arg32(r, sp, 9);
+        const u32 al_addr = arg32(r, sp, 10);
+        NTSTATUS s = spawn_wp81_child(paccess, taccess, pflags, tflags, pp_addr, ci_addr, al_addr, p_out, t_out);
         if (g_verbose >= 1) {
-            std::fprintf(stderr, "[wp81-spawn] NtCreateUserProcess image=\"%s\" cmd=\"%s\"\n", img_str.c_str(), cmd_str.c_str());
+            std::fprintf(stderr, "[wp81-spawn] NtCreateUserProcess -> 0x%08x\n", s);
             std::fflush(stderr);
         }
-        return st::NOT_IMPLEMENTED;
+        return s;
     }
     if (std::strcmp(name, "NtFlushBuffersFile") == 0) {
         return call_nt64(name, {expand_handle(arg32(r, sp, 0)), narrow_iosb(arg32(r, sp, 1))});

@@ -107,9 +107,15 @@ abstract class Cargo @Inject constructor(private val exec: ExecOperations) : Def
             environment("CXX_aarch64_linux_android", clangxx)
             environment("AR_aarch64_linux_android", ar)
             // Messages name source files: not with the folders, and so the user name, of whoever builds.
-            val folders = listOf((System.getenv("CARGO_HOME") ?: (System.getProperty("user.home") + "/.cargo")) to "/cargo", workingDir.parentFile.parent to "/WinDroid")
+            val cargoHome = System.getenv("CARGO_HOME") ?: (System.getProperty("user.home") + "/.cargo")
+            val folders = listOf(cargoHome to "/cargo", workingDir.parentFile.parent to "/WinDroid")
             environment("CARGO_ENCODED_RUSTFLAGS", folders.joinToString("\u001f") { (from, to) -> "--remap-path-prefix=$from=$to" })
-            environment("CFLAGS_aarch64_linux_android", folders.joinToString(" ") { (from, to) -> "-ffile-prefix-map=$from=$to" })
+            if (isWin) {
+                environment("CC_SHELL_ESCAPED_FLAGS", "1")
+                environment("CFLAGS_aarch64_linux_android", folders.joinToString(" ") { (from, to) -> "-ffile-prefix-map=\"${from.replace('\\', '/')}=$to\"" })
+            } else {
+                environment("CFLAGS_aarch64_linux_android", folders.joinToString(" ") { (from, to) -> "-ffile-prefix-map=$from=$to" })
+            }
         }
     }
 }

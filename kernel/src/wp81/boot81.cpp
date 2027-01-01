@@ -1,13 +1,17 @@
 // WP8.1 ARM32 NT 6.3 entry points: --wp81-selftest, --wp81-probe, and --wp81-boot.
 #include "wp81.hpp"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <linux/memfd.h>
+#include <poll.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
 #include <csignal>
@@ -22,13 +26,19 @@
 #include <ucontext.h>
 #include <vector>
 
+#include "../boot.hpp"
+#include "../budget.hpp"
+#include "../deaths.hpp"
+#include "../file.hpp"
 #include "../fs.hpp"
 #include "../ke.hpp"
 #include "../log.hpp"
 #include "../nt/power.hpp"
+#include "../nt/protection.hpp"
 #include "../nt/token.hpp"
 #include "../object.hpp"
 #include "../registry.hpp"
+#include "../spawn.hpp"
 #include "../syscall.hpp"
 #include "../thread.hpp"
 #include "../timezone.hpp"
@@ -215,7 +225,7 @@ private:
         const i32 gap = 14;
         const i32 lx = (w_ - (tile * 2 + gap)) / 2;
         const i32 ly = h_ / 4 - tile;
-        const u32 wp_blue = 0xFFE2A11Bu;  // BGRA for #1BA1E2
+        const u32 wp_blue = 0xFF1BA1E2u;  // BGRA for #1BA1E2
         fill_rect(lx, ly, tile, tile, wp_blue);
         fill_rect(lx + tile + gap, ly, tile, tile, wp_blue);
         fill_rect(lx, ly + tile + gap, tile, tile, wp_blue);
@@ -339,16 +349,22 @@ void install_crash_handler() {
     sigaction(SIGILL, &sa, nullptr);
 }
 
-void init_pocketnt_for_wp81(const std::string& root_dir) {
-    win32k::session_init_local();
+std::atomic<bool> g_zygote_ready{false};
+
+void init_pocketnt_for_wp81(const std::string& root_dir, u64 parent_pid, u64 token_state_val, bool with_zygote) {
+    win32k::session_init_local(with_zygote);
+    if (with_zygote) g_zygote_ready.store(true, std::memory_order_release);
     AddressSpace::get().init();
     win32k::session_register();
-    set_process_token(system_token_state());
+    set_process_token(token_state_val ? token_state_val : system_token_state());
     auto& proc = process();
     proc.pid = static_cast<u64>(getpid()) * 8;
+    if (with_zygote) {
+        watch_deaths();
+    }
     {
         ke::Guard g;
-        ke::attach(0);
+        ke::attach(parent_pid);
     }
     if (!t_self) {
         auto th = std::make_shared<Thread>();
@@ -363,6 +379,82 @@ void init_pocketnt_for_wp81(const std::string& root_dir) {
     wnf_init();
     power_init();
     timezone_init();
+}
+
+void install_inherited_wp81(const BootSpec& spec) {
+    std::vector<int> fds;
+    for (const auto& h : spec.handles) {
+        if (h.fd >= 0) {
+            if (fds.size() <= static_cast<size_t>(h.fd)) fds.resize(static_cast<size_t>(h.fd) + 1, -1);
+            fds[static_cast<size_t>(h.fd)] = kChildFirstInheritedFd + h.fd;
+        }
+    }
+    for (const auto& h : spec.handles) {
+        auto o = ke::decode_object(h, fds);
+        u32 access = h.access;
+        if (o && !nt_success(open_rights(*o, access))) o = nullptr;
+        if (!o || !handles().insert_at(h.value, o, access, h.attributes)) {
+            PN_INFO("[wp81-child] inherited handle 0x%llx unavailable", static_cast<unsigned long long>(h.value));
+        }
+    }
+}
+
+void reap_wp81_child(std::shared_ptr<Process> proc, std::shared_ptr<Thread> th) {
+    block_signals();
+    ExitMsg m{};
+    size_t got = 0;
+    while (got < sizeof(m)) {
+        ssize_t n = ::read(proc->ctl, reinterpret_cast<char*>(&m) + got, sizeof(m) - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        got += static_cast<size_t>(n);
+    }
+    const bool reported = (got == sizeof(m) && m.magic == ExitMsg().magic);
+    for (int i = 0; !reported && i < 2000 && ke::present(proc->host_pid); ++i) ::usleep(1000);
+    std::lock_guard lk(wait_mutex());
+    u32 status = proc->exit_status;
+    if (status == st::PENDING) status = reported ? m.status : 0xC0000005u;
+    proc->exit_status = status;
+    proc->exited = true;
+    th->exit_status = status;
+    th->exited = true;
+    ::close(proc->ctl);
+    proc->ctl = -1;
+    PN_INFO("[wp81-spawn] child %d exited with 0x%08x", proc->host_pid, status);
+    wake_waiters();
+}
+
+void let_go_wp81(Process& child) {
+    std::lock_guard lk(wait_mutex());
+    const char go = 1;
+    if (child.ctl >= 0) (void)::send(child.ctl, &go, 1, MSG_NOSIGNAL);
+}
+
+bool readable32(u32 addr, u32 len) {
+    return addr != 0 && addr < kWp81MaxUserAddress &&
+           static_cast<u64>(addr) + len <= kWp81MaxUserAddress &&
+           AddressSpace::get().readable(addr, len);
+}
+
+bool writable32(u32 addr, u32 len) {
+    return addr != 0 && addr < kWp81MaxUserAddress &&
+           static_cast<u64>(addr) + len <= kWp81MaxUserAddress &&
+           AddressSpace::get().writable(addr, len);
+}
+
+std::u16string read_ustr32(u32 pp_addr, u32 off, bool normalized) {
+    if (!readable32(pp_addr + off, sizeof(UnicodeString32))) return {};
+    UnicodeString32 us{};
+    std::memcpy(&us, reinterpret_cast<const void*>(static_cast<uintptr_t>(pp_addr + off)), sizeof(us));
+    if (!us.Length || !us.Buffer || (us.Length & 1u)) return {};
+    const u32 buf = normalized ? us.Buffer : pp_addr + us.Buffer;
+    if (!readable32(buf, us.Length)) return {};
+    return std::u16string(reinterpret_cast<const char16_t*>(static_cast<uintptr_t>(buf)), us.Length / 2);
+}
+
+std::string basename_narrow(const std::u16string& path) {
+    const size_t slash = path.find_last_of(u"\\/");
+    return narrow(slash == std::u16string::npos ? path : path.substr(slash + 1));
 }
 
 std::atomic<u32> g_rt_ntdll_base{0};
@@ -597,13 +689,465 @@ int run_selftest() {
     return pass ? 0 : 1;
 }
 
+NTSTATUS spawn_wp81_child(u32 paccess, u32 taccess, u32 pflags, u32 tflags,
+                          u32 pp_addr, u32 ci_addr, u32 al_addr,
+                          u32 p_out_addr, u32 t_out_addr) {
+    if (!g_zygote_ready.load(std::memory_order_acquire)) {
+        return st::NOT_IMPLEMENTED;
+    }
+    if (!pp_addr || !readable32(pp_addr, sizeof(RtlUserProcessParameters32))) {
+        return st::INVALID_PARAMETER;
+    }
+
+    constexpr u32 kPsAttrToken = 2;
+    constexpr u32 kPsAttrClientId = 3;
+    constexpr u32 kPsAttrTebAddress = 4;
+    constexpr u32 kPsAttrImageName = 5;
+    constexpr u32 kPsAttrImageInfo = 6;
+    constexpr u32 kPsAttrErrorMode = 9;
+    constexpr u32 kPsAttrHandleList = 11;
+    constexpr u32 kPsCreateFailOnFileOpen = 1;
+    constexpr u32 kPsCreateFailExeFormat = 3;
+    constexpr u32 kPsCreateSuccess = 6;
+    constexpr u32 kInheritHandles = 0x4u;
+    constexpr u32 kObjInherit = 0x2u;
+
+    struct PsAttribute32 {
+        u32 Attribute;
+        u32 Size;
+        u32 Value;
+        u32 ReturnLength;
+    };
+    static_assert(sizeof(PsAttribute32) == 16);
+
+    std::u16string image_nt;
+    u32 client_id_addr = 0;
+    u32 image_info_addr = 0;
+    u32 teb_out_addr = 0;
+    std::shared_ptr<Object> token;
+    std::vector<u32> inherit_list;
+    bool listed = false;
+    u32 error_mode = process().cell ? process().cell->kept.error_mode : 1u;
+
+    if (al_addr && readable32(al_addr, 4)) {
+        u32 total = 0;
+        std::memcpy(&total, reinterpret_cast<const void*>(static_cast<uintptr_t>(al_addr)), 4);
+        if (total >= 4 && total <= 0x4000u && readable32(al_addr, total)) {
+            for (u32 off = 4; off + sizeof(PsAttribute32) <= total; off += sizeof(PsAttribute32)) {
+                PsAttribute32 attr{};
+                std::memcpy(&attr, reinterpret_cast<const void*>(static_cast<uintptr_t>(al_addr + off)), sizeof(attr));
+                switch (attr.Attribute & 0xFFFFu) {
+                    case kPsAttrImageName:
+                        if (attr.Value && attr.Size && !(attr.Size & 1u) && readable32(attr.Value, attr.Size)) {
+                            image_nt.assign(reinterpret_cast<const char16_t*>(static_cast<uintptr_t>(attr.Value)), attr.Size / 2);
+                        }
+                        break;
+                    case kPsAttrToken:
+                        token = handles().get(attr.Value);
+                        if (token && token->type != ObjType::Token) token = nullptr;
+                        break;
+                    case kPsAttrClientId:
+                        if (attr.Size >= sizeof(ClientId32)) client_id_addr = attr.Value;
+                        break;
+                    case kPsAttrImageInfo:
+                        if (attr.Size >= 0x30u) image_info_addr = attr.Value;
+                        break;
+                    case kPsAttrTebAddress:
+                        if (attr.Size >= 4) teb_out_addr = attr.Value;
+                        break;
+                    case kPsAttrErrorMode:
+                        if (attr.Size >= 4 && readable32(attr.Value, 4)) {
+                            std::memcpy(&error_mode, reinterpret_cast<const void*>(static_cast<uintptr_t>(attr.Value)), 4);
+                        }
+                        break;
+                    case kPsAttrHandleList:
+                        listed = true;
+                        for (u32 k = 0; k + 4 <= attr.Size; k += 4) {
+                            if (readable32(attr.Value + k, 4)) {
+                                u32 hv = 0;
+                                std::memcpy(&hv, reinterpret_cast<const void*>(static_cast<uintptr_t>(attr.Value + k)), 4);
+                                inherit_list.push_back(hv);
+                            }
+                        }
+                        break;
+                    default:
+                        break;
+                }
+            }
+        }
+    }
+    while (!image_nt.empty() && image_nt.back() == 0) image_nt.pop_back();
+
+    u32 pp_flags = 0;
+    std::memcpy(&pp_flags, reinterpret_cast<const void*>(static_cast<uintptr_t>(pp_addr + offsetof(RtlUserProcessParameters32, Flags))), 4);
+    const bool normalized = (pp_flags & 1u) != 0;
+    if (image_nt.empty()) image_nt = read_ustr32(pp_addr, offsetof(RtlUserProcessParameters32, ImagePathName), normalized);
+    if (image_nt.empty()) return st::INVALID_PARAMETER;
+    if (image_nt.size() > 2 && image_nt[1] == u':') image_nt = dos_to_nt(image_nt);
+
+    auto set_ci_state = [&](u32 state) {
+        if (ci_addr && writable32(ci_addr, 8)) {
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(ci_addr + 4)), &state, 4);
+        }
+    };
+
+    NTSTATUS s = st::SUCCESS;
+    auto sec = open_image_section(image_nt, s);
+    if (!sec) {
+        set_ci_state(s == 0xC000012Fu || s == st::INVALID_IMAGE_FORMAT ? kPsCreateFailExeFormat : kPsCreateFailOnFileOpen);
+        PN_INFO("[wp81-spawn] cannot open %s: 0x%08x", narrow(image_nt).c_str(), s);
+        return s;
+    }
+    if (sec->img.machine != IMAGE_FILE_MACHINE_ARMNT) {
+        set_ci_state(kPsCreateFailExeFormat);
+        PN_INFO("[wp81-spawn] %s is not ARMNT (0x%04x)", narrow(image_nt).c_str(), sec->img.machine);
+        return st::INVALID_IMAGE_FORMAT;
+    }
+
+    if (!paccess) paccess = 0x1FFFFFu;
+    if (!taccess) taccess = 0x1FFFFFu;
+
+    BootSpec spec;
+    spec.child = true;
+    spec.parent_pid = process().pid;
+    spec.error_mode = error_mode;
+    spec.suspended = (tflags & 1u) != 0;
+    spec.token = token_state(token ? token.get() : process_token().get());
+    spec.image = image_nt.rfind(u"\\??\\", 0) == 0 ? image_nt.substr(4) : image_nt;
+    spec.cmdline = read_ustr32(pp_addr, offsetof(RtlUserProcessParameters32, CommandLine), normalized);
+    if (spec.cmdline.empty()) spec.cmdline = spec.image;
+    spec.cwd = read_ustr32(pp_addr, offsetof(RtlUserProcessParameters32, CurrentDirectoryDosPath), normalized);
+    spec.dll_path = read_ustr32(pp_addr, offsetof(RtlUserProcessParameters32, DllPath), normalized);
+    spec.title = read_ustr32(pp_addr, offsetof(RtlUserProcessParameters32, WindowTitle), normalized);
+    spec.desktop = read_ustr32(pp_addr, offsetof(RtlUserProcessParameters32, DesktopInfo), normalized);
+    spec.shell_info = read_ustr32(pp_addr, offsetof(RtlUserProcessParameters32, ShellInfo), normalized);
+    spec.process_flags = pflags;
+
+    auto read_pp_u32 = [&](u32 off) -> u32 {
+        u32 v = 0;
+        if (readable32(pp_addr + off, 4)) {
+            std::memcpy(&v, reinterpret_cast<const void*>(static_cast<uintptr_t>(pp_addr + off)), 4);
+        }
+        return v;
+    };
+    spec.std_in = read_pp_u32(offsetof(RtlUserProcessParameters32, StandardInput));
+    spec.std_out = read_pp_u32(offsetof(RtlUserProcessParameters32, StandardOutput));
+    spec.std_err = read_pp_u32(offsetof(RtlUserProcessParameters32, StandardError));
+    spec.console = read_pp_u32(offsetof(RtlUserProcessParameters32, ConsoleHandle));
+
+    const u32 env32_raw = read_pp_u32(offsetof(RtlUserProcessParameters32, Environment));
+    if (env32_raw) {
+        const u32 env32 = normalized ? env32_raw : (pp_addr + env32_raw);
+        u32 env_bytes = read_pp_u32(0x290u);
+        if (!env_bytes && readable32(env32, 4)) {
+            u32 cur = env32;
+            while (cur + 4 <= kWp81MaxUserAddress && readable32(cur, 4)) {
+                u16 c0 = 0, c1 = 0;
+                std::memcpy(&c0, reinterpret_cast<const void*>(static_cast<uintptr_t>(cur)), 2);
+                std::memcpy(&c1, reinterpret_cast<const void*>(static_cast<uintptr_t>(cur + 2)), 2);
+                cur += 2;
+                if (c0 == 0 && c1 == 0) { cur += 2; break; }
+                if (cur - env32 > 0x10000u) break;
+            }
+            env_bytes = cur - env32;
+        }
+        if (env_bytes > 0 && env_bytes <= 0x20000u && readable32(env32, env_bytes)) {
+            spec.environment.assign(reinterpret_cast<const char16_t*>(static_cast<uintptr_t>(env32)), env_bytes / 2);
+        }
+    }
+
+    budget::Place place(image_nt);
+    if (!place) return st::INSUFFICIENT_RESOURCES;
+
+    std::vector<int> fds = {0, 1, 2, -1};
+    std::vector<int> owned;
+    std::vector<u64> seen;
+    auto pass = [&](u64 value) {
+        if (!value || value >= 0xFFFFFFF0ull || std::find(seen.begin(), seen.end(), value) != seen.end()) return;
+        seen.push_back(value);
+        HandleEntry e;
+        if (!handles().entry(value, e)) return;
+        SpecHandle h;
+        h.value = value;
+        h.access = e.access;
+        h.attributes = e.attributes;
+        std::vector<int> own;
+        if (!ke::encode_object(e.obj, h, own)) return;
+        for (int d : own) {
+            h.fd = static_cast<int>(fds.size()) - kChildFirstInheritedFd;
+            owned.push_back(d);
+            fds.push_back(d);
+        }
+        spec.handles.push_back(std::move(h));
+    };
+    if (pflags & kInheritHandles) {
+        for (const auto& [value, e] : handles().snapshot()) {
+            if (e.attributes & kObjInherit) {
+                if (!listed || std::find(inherit_list.begin(), inherit_list.end(), static_cast<u32>(value)) != inherit_list.end()) {
+                    pass(value);
+                }
+            }
+        }
+    }
+    pass(spec.std_in);
+    pass(spec.std_out);
+    pass(spec.std_err);
+    pass(spec.console);
+
+    int sv[2];
+    if (::socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0) {
+        for (int d : owned) ::close(d);
+        return st::INSUFFICIENT_RESOURCES;
+    }
+    fds[kChildCtlFd] = sv[1];
+    const int pid = spawn_child(fds);
+    place.used();
+    ::close(sv[1]);
+    for (int d : owned) ::close(d);
+    if (pid <= 0) {
+        ::close(sv[0]);
+        return st::INSUFFICIENT_RESOURCES;
+    }
+
+    const int ctl = sv[0];
+    std::string data = encode_spec(spec);
+    const u32 len = static_cast<u32>(data.size());
+    data.insert(0, reinterpret_cast<const char*>(&len), sizeof(len));
+    bool ok = (::send(ctl, data.data(), data.size(), MSG_NOSIGNAL) == static_cast<ssize_t>(data.size()));
+    ReadyMsg ready{};
+    size_t got = 0;
+    while (ok && got < sizeof(ready)) {
+        pollfd p{ctl, POLLIN, 0};
+        const int pr = ::poll(&p, 1, 30000);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr <= 0) { ok = false; break; }
+        const ssize_t n = ::read(ctl, reinterpret_cast<char*>(&ready) + got, sizeof(ready) - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) { ok = false; break; }
+        got += static_cast<size_t>(n);
+    }
+    if (!ok || ready.magic != ReadyMsg().magic) {
+        kill_at_boundary(pid);
+        ::close(ctl);
+        PN_INFO("[wp81-spawn] child %d for %s failed startup handshake", pid, narrow(image_nt).c_str());
+        return 0xC0000142u;
+    }
+
+    auto proc = std::make_shared<Process>();
+    proc->remote = true;
+    proc->host_pid = pid;
+    proc->pid = static_cast<u64>(pid) * 8;
+    proc->peb = ready.peb;
+    proc->params = ready.params;
+    proc->peb32 = ready.peb;
+    proc->params32 = ready.params;
+    proc->main_tid = ready.tid;
+    proc->image_path = image_nt;
+    proc->command_line = spec.cmdline;
+    proc->ctl = ctl;
+    proc->image = image_information(sec->img);
+    proc->image.TransferAddress = sec->img.image_base + sec->img.entry_rva;
+    ke::adopt_process(proc->pid, proc);
+
+    auto th = std::make_shared<Thread>();
+    th->tid = ready.tid;
+    th->remote = proc;
+
+    const u64 hp = handles().insert(proc, paccess);
+    const u64 ht = handles().insert(th, taccess);
+    if (p_out_addr && writable32(p_out_addr, 4)) {
+        const u32 h32 = static_cast<u32>(hp);
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(p_out_addr)), &h32, 4);
+    }
+    if (t_out_addr && writable32(t_out_addr, 4)) {
+        const u32 h32 = static_cast<u32>(ht);
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(t_out_addr)), &h32, 4);
+    }
+    if (client_id_addr && writable32(client_id_addr, sizeof(ClientId32))) {
+        ClientId32 cid{static_cast<u32>(proc->pid), static_cast<u32>(th->tid)};
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(client_id_addr)), &cid, sizeof(cid));
+    }
+    if (image_info_addr && writable32(image_info_addr, 0x30u)) {
+        struct SecImg32 {
+            u32 TransferAddress, ZeroBits, MaximumStackSize, CommittedStackSize, SubSystemType;
+            u16 SubSystemMinorVersion, SubSystemMajorVersion, MinorOperatingSystemVersion, MajorOperatingSystemVersion;
+            u16 ImageCharacteristics, DllCharacteristics, Machine;
+            u8 ImageContainsCode, ImageFlags;
+            u32 LoaderFlags, ImageFileSize, CheckSum;
+        };
+        static_assert(sizeof(SecImg32) == 0x30u);
+        SecImg32 si{};
+        si.TransferAddress = static_cast<u32>(sec->img.image_base + sec->img.entry_rva);
+        si.MaximumStackSize = static_cast<u32>(sec->img.stack_reserve);
+        si.CommittedStackSize = static_cast<u32>(sec->img.stack_commit);
+        si.SubSystemType = sec->img.subsystem;
+        si.SubSystemMinorVersion = sec->img.subsystem_minor;
+        si.SubSystemMajorVersion = sec->img.subsystem_major;
+        si.MinorOperatingSystemVersion = sec->img.os_minor;
+        si.MajorOperatingSystemVersion = sec->img.os_major;
+        si.ImageCharacteristics = sec->img.characteristics;
+        si.DllCharacteristics = sec->img.dll_characteristics;
+        si.Machine = sec->img.machine;
+        si.ImageContainsCode = 1;
+        si.ImageFileSize = sec->img.size_of_image;
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(image_info_addr)), &si, sizeof(si));
+    }
+    if (teb_out_addr && writable32(teb_out_addr, 4)) {
+        const u32 zero = 0;
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(teb_out_addr)), &zero, 4);
+    }
+    if (ci_addr && writable32(ci_addr, 0x34u)) {
+        set_ci_state(kPsCreateSuccess);
+        std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(ci_addr + 8)), 0, 0x2Cu);
+        const u64 p_nat = ready.params;
+        const u64 peb_nat = ready.peb;
+        const u32 cur_flags = 1u;
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(ci_addr + 0x18)), &p_nat, 8);
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(ci_addr + 0x24)), &cur_flags, 4);
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(ci_addr + 0x28)), &peb_nat, 8);
+    }
+
+    std::thread(reap_wp81_child, proc, th).detach();
+    let_go_wp81(*proc);
+
+    const std::string base = basename_narrow(spec.image);
+    PN_INFO("[wp81-spawn] started %s as child host_pid=%d win_pid=%llu suspended=%d cmd=\"%s\"",
+            base.c_str(), pid, static_cast<unsigned long long>(proc->pid), spec.suspended ? 1 : 0, narrow(spec.cmdline).c_str());
+    char note[96];
+    std::snprintf(note, sizeof(note), "SPAWNED %s (PID %d)", base.c_str(), pid);
+    notify_boot_status("WP8.1 MULTI-PROCESS", note);
+    return st::SUCCESS;
+}
+
+[[noreturn]] void boot_wp81_child(const std::string& root_dir, const BootSpec& spec) {
+    set_active(true);
+    install_crash_handler();
+    init_pocketnt_for_wp81(root_dir, spec.parent_pid, spec.token, false);
+    install_inherited_wp81(spec);
+
+    RootInfo info = detect_root(root_dir);
+    if (!info.is_wp81) {
+        child_report_exit(10);
+        ke::detach(10);
+        _exit(10);
+    }
+    const u32 build = info.build ? info.build : kDefaultBuild;
+    setup_wp81_kusd(build);
+    init_wp81_csr(build, false);
+
+    u32 ntdll_base = 0;
+    u64 ldr_init_thunk = 0;
+    u64 rtl_user_thread_start = 0;
+    if (!info.ntdll_path.empty()) {
+        ImageInfo ntdll_img{};
+        if (nt_success(map_pe32_armnt(info.ntdll_path, ntdll_base, ntdll_img))) {
+            bind_syscalls_arm32(ntdll_base, "ntdll.dll");
+            ldr_init_thunk = pe_export(ntdll_base, "LdrInitializeThunk");
+            rtl_user_thread_start = pe_export(ntdll_base, "RtlUserThreadStart");
+        }
+    }
+
+    const std::u16string nt_img = spec.image.rfind(u"\\??\\", 0) == 0 ? spec.image : dos_to_nt(spec.image);
+    ResolvedPath rp{};
+    if (!nt_success(resolve_nt_path(nt_img, rp)) || !rp.exists) {
+        PN_INFO("[wp81-child] image not found: %s", narrow(nt_img).c_str());
+        child_report_exit(0xC0000034u);
+        ke::detach(0xC0000034u);
+        _exit(11);
+    }
+
+    u32 exe_base = 0;
+    ImageInfo exe_img{};
+    NTSTATUS s = map_pe32_armnt(rp.host, exe_base, exe_img);
+    if (!nt_success(s)) {
+        PN_INFO("[wp81-child] failed to map %s: 0x%08x", rp.host.c_str(), s);
+        child_report_exit(s);
+        ke::detach(s);
+        _exit(12);
+    }
+
+    u32 peb32 = 0, teb32 = 0, stack_top = 0;
+    s = setup_peb_teb_32(exe_base, exe_img, build, nt_img, spec.cmdline.empty() ? spec.image : spec.cmdline,
+                         peb32, teb32, stack_top, root_dir, spec.cwd, spec.environment,
+                         static_cast<u32>(spec.std_in), static_cast<u32>(spec.std_out),
+                         static_cast<u32>(spec.std_err), static_cast<u32>(spec.console));
+    if (!nt_success(s)) {
+        child_report_exit(s);
+        ke::detach(s);
+        _exit(13);
+    }
+
+    u32 params32 = 0;
+    std::memcpy(&params32, reinterpret_cast<const void*>(static_cast<uintptr_t>(peb32 + offsetof(Peb32, ProcessParameters))), 4);
+    process().peb = peb32;
+    process().peb32 = peb32;
+    process().params = params32;
+    process().params32 = params32;
+    process().image_base = exe_base;
+    process().image_path = nt_img;
+    process().command_line = spec.cmdline.empty() ? spec.image : spec.cmdline;
+    process().image = image_information(exe_img);
+    process().image.TransferAddress = exe_base + exe_img.entry_rva;
+    if (t_self) {
+        t_self->teb = teb32;
+        t_self->suspend_count = spec.suspended ? 1u : 0u;
+        process().main_tid = t_self->tid;
+    }
+    set_runtime_entry_info(ntdll_base, static_cast<u32>(ldr_init_thunk), static_cast<u32>(rtl_user_thread_start), peb32);
+    ke::start();
+    child_report_ready(peb32, params32, t_self ? t_self->tid : 0);
+    child_wait_go();
+
+    if (t_self && t_self->suspend_count > 0) {
+        std::unique_lock lk(wait_mutex());
+        wait_cv().wait(lk, [&] { return t_self->suspend_count == 0 || process().exiting; });
+    }
+
+    Arm32State st{};
+    st.tpidrurw = teb32;
+    st.peb32 = peb32;
+    st.teb32 = teb32;
+    if (ldr_init_thunk && rtl_user_thread_start) {
+        const u32 ctx_addr = (stack_top - 0x200u) & ~7u;
+        auto* ctx = reinterpret_cast<u32*>(static_cast<uintptr_t>(ctx_addr));
+        std::memset(ctx, 0, 0x1A0u);
+        ctx[0] = 0x00200007u;
+        ctx[1] = (exe_base + exe_img.entry_rva) | 1u;
+        ctx[2] = peb32;
+        ctx[14] = stack_top;
+        ctx[16] = static_cast<u32>(rtl_user_thread_start) | 1u;
+        ctx[17] = 0x30u;
+        st.r[0] = ctx_addr;
+        st.r[1] = ntdll_base;
+        st.r[2] = 0;
+        st.r[13] = ctx_addr;
+        st.r[15] = static_cast<u32>(ldr_init_thunk) | 1u;
+    } else {
+        st.r[0] = peb32;
+        st.r[13] = stack_top;
+        st.r[15] = (exe_base + exe_img.entry_rva) | 1u;
+    }
+
+    PN_INFO("[wp81-child] entering %s (pid=%d entry=0x%08x)", basename_narrow(nt_img).c_str(), getpid(), exe_base + exe_img.entry_rva);
+    const int rc = run_arm32_loop(st, 0);
+    dump_syscall32_summary();
+    child_report_exit(st.exit_status);
+    ke::detach(st.exit_status);
+    std::fflush(stdout);
+    std::fflush(stderr);
+    _exit(rc);
+}
+
 int probe_pe(const std::string& root_dir, const std::string& pe_path, const std::vector<std::string>& args) {
     set_active(true);
     install_crash_handler();
-    init_pocketnt_for_wp81(root_dir);
+    init_pocketnt_for_wp81(root_dir, 0, 0, false);
     RootInfo info = detect_root(root_dir);
     const u32 build = info.build ? info.build : kDefaultBuild;
     setup_wp81_kusd(build);
+    const bool is_csrss = (basename_narrow(widen(pe_path)).find("csrss") != std::string::npos) ||
+                          (basename_narrow(widen(pe_path)).find("CSRSS") != std::string::npos);
+    init_wp81_csr(build, !is_csrss);
 
     u32 ntdll_base = 0;
     u64 ldr_init_thunk = 0;
@@ -683,9 +1227,16 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
     _exit(rc);
 }
 
-[[noreturn]] void boot_wp81(const std::string& root_dir, const BootSpec& /*spec*/, const std::string& session_socket) {
+[[noreturn]] void boot_wp81(const std::string& root_dir, const BootSpec& /*spec*/,
+                            const std::string& session_socket,
+                            const std::vector<std::string>& kernel_args) {
     set_active(true);
     install_crash_handler();
+
+    // CRITICAL: initialize the local shared session and fork the zygote BEFORE starting
+    // BootDisplay or any background threads!
+    if (!kernel_args.empty()) spawn_init(kernel_args);
+    init_pocketnt_for_wp81(root_dir, 0, 0, !kernel_args.empty());
 
     BootDisplay fb;
     const bool has_fb = fb.start(session_socket, 1440, 2560);
@@ -723,8 +1274,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
         s_hook_fn = nullptr;
     };
 
-    push_line("INIT POCKETNT SUBSYSTEMS", "INITIALIZING SESSION & ADDRESS SPACE");
-    init_pocketnt_for_wp81(root_dir);
+    push_line("INIT POCKETNT SUBSYSTEMS", "SESSION & MULTI-PROC ZYGOTE READY");
 
     RootInfo info = detect_root(root_dir);
     push_line("NT 6.3 ARM32 NATIVE BOOT", "ROOT: " + root_dir);
@@ -742,6 +1292,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
 
     const u32 build = info.build ? info.build : kDefaultBuild;
     setup_wp81_kusd(build);
+    init_wp81_csr(build, false);
 
     int stubs = 0;
     u32 ntdll_base = 0;

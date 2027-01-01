@@ -108,6 +108,13 @@ class KernelConsoleActivity : Activity() {
             topMargin = Wp81Theme.dp(this@KernelConsoleActivity, 4)
         })
 
+        val rowProbe = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        rowProbe.addView(actionBtn("Probe WININIT", 0xFF6A00FF.toInt()) { probeSystemExe("wininit.exe") })
+        rowProbe.addView(actionBtn("Probe CSRSS", 0xFF6A00FF.toInt()) { probeSystemExe("csrss.exe") })
+        root.addView(rowProbe, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            topMargin = Wp81Theme.dp(this@KernelConsoleActivity, 4)
+        })
+
         missingView = TextView(this).apply {
             text = "Missing NT 6.3 syscalls: none logged yet"
             setTextColor(0xFFF0A30A.toInt())
@@ -259,6 +266,20 @@ class KernelConsoleActivity : Activity() {
         runBinary(listOf(kernel, "--root", root, "--wp81-boot"))
     }
 
+    private fun probeSystemExe(name: String) {
+        val root = driveDir()
+        val windows = childIgnoreCase(root, "Windows")
+        val sys32 = windows?.let { childIgnoreCase(it, "System32") }
+        val exe = sys32?.let { childIgnoreCase(it, name) }
+        if (exe == null) {
+            appendLog("ERROR: $name was not found in ${root.absolutePath}/Windows/System32")
+            return
+        }
+        val kernel = binPath("libpocketnt.so")
+        appendLog("==> Probing WP8.1 $name with verbose syscall and object-name logging")
+        runBinary(listOf(kernel, "--root", root.absolutePath, "-v", "--wp81-probe", exe.absolutePath))
+    }
+
     private fun pickFile(req: Int) {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
@@ -321,7 +342,7 @@ class KernelConsoleActivity : Activity() {
             val kernel = binPath("libpocketnt.so")
             val root = driveDir()
             appendLog("==> Probing ARM32 EXE: ${exe.name}")
-            runBinary(listOf(kernel, "--root", root.absolutePath, "--wp81-probe", exe.absolutePath))
+            runBinary(listOf(kernel, "--root", root.absolutePath, "-v", "--wp81-probe", exe.absolutePath))
         }
     }
 
