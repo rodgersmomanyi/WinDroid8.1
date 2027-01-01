@@ -66,6 +66,7 @@ struct Win32k32State {
     u32 dcomp_event = 0;
     u32 dcomp_conn = 0;
     u32 dcomp_next_synth = 0x00010000u;
+    std::atomic<u64> dcomp_frame_id{1};
 };
 
 Win32k32State& state() {
@@ -119,6 +120,16 @@ void write_u8(u32 addr, u8 v) {
 
 void write_i32(u32 addr, i32 v) {
     std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(addr)), &v, 4);
+}
+
+void write_u16_str(u32 addr, const char16_t* s, size_t max_chars) {
+    if (max_chars == 0) return;
+    size_t i = 0;
+    while (i + 1 < max_chars && s[i]) {
+        write_u16(addr + static_cast<u32>(i * 2), static_cast<u16>(s[i]));
+        ++i;
+    }
+    write_u16(addr + static_cast<u32>(i * 2), 0u);
 }
 
 NTSTATUS call_win32k64(const char* name, std::initializer_list<u64> args) {
@@ -224,31 +235,35 @@ bool ensure_user_shared_locked(Win32k32State& s, Arm32State& st) {
     s.disp_info32 = base + kServerInfoSize + kHandleTableBytes;
 
     // Minimal SERVERINFO32 header.
-    write_u32(s.psi32 + 0x00u, 0u);  // dwSRVIFlags
-    write_u32(s.psi32 + 0x04u, 1u);  // cHandleEntries
+    write_u32(s.psi32 + 0x00u, 0u);               // dwSRVIFlags
+    write_u32(s.psi32 + 0x04u, kUserMaxHandles);  // cHandleEntries
 
     // Populate primary MONITOR32 inside DISPLAYINFO32 (1080x1920 Lumia 930 panel).
+    // Offsets verified from Lumia 930 minuser.dll!GetMonitorInfoW (0x10017bd4..0x10017d36).
     const u32 mon = s.disp_info32 + kMonitorOffset;
     write_u32(mon + 0x00u, 0x00010001u);  // hMonitor
-    write_u32(mon + 0x10u, 1u);           // dwFlags = MONITORINFOF_PRIMARY
-    // rcMonitor at +0x14, rcWork at +0x24
-    for (u32 off : {0x14u, 0x24u}) {
+    for (u32 off : {0x10u, 0x20u, 0x30u, 0x40u, 0x50u, 0x60u}) {
         write_i32(mon + off + 0u, 0);
         write_i32(mon + off + 4u, 0);
         write_i32(mon + off + 8u, kScreenW);
         write_i32(mon + off + 12u, kScreenH);
     }
-    write_u16(mon + 0x34u, 96u);  // dpiX
-    write_u16(mon + 0x36u, 96u);  // dpiY
+    write_u16(mon + 0x70u, 96u);  // dpiX
+    write_u16(mon + 0x72u, 96u);  // dpiY
 
-    // DISPLAYINFO32 header: cMonitors, pMonitorPrimary, pMonitorFirst, rcScreen.
+    // Register HMONITOR = 0x00010001 in aheList[1] (TYPE_MONITOR = 12, wUniq = 1).
+    const u32 he = s.ahe_list32 + kHandleEntry32Size;
+    write_u32(he + 0x00u, mon);   // phead
+    write_u32(he + 0x04u, 0u);    // pOwner
+    write_u8(he + 0x08u, 0x0Cu);  // bType = TYPE_MONITOR
+    write_u8(he + 0x09u, 0u);     // bFlags
+    write_u16(he + 0x0Au, 1u);    // wUniq
+
+    // DISPLAYINFO32 header: cMonitors, pMonitorPrimary (+0x04 and +0x30), pMonitorFirst.
     write_u32(s.disp_info32 + 0x00u, 1u);
     write_u32(s.disp_info32 + 0x04u, mon);
     write_u32(s.disp_info32 + 0x08u, mon);
-    write_i32(s.disp_info32 + 0x0Cu, 0);
-    write_i32(s.disp_info32 + 0x10u, 0);
-    write_i32(s.disp_info32 + 0x14u, kScreenW);
-    write_i32(s.disp_info32 + 0x18u, kScreenH);
+    write_u32(s.disp_info32 + 0x30u, mon);  // minuser.dll!GetMonitorInfoW reads [dispInfo+0x30]
 
     PN_INFO("[wp81-w32k] initialized MinUser shared memory: psi=0x%08x aheList=0x%08x dispInfo=0x%08x (%dx%d)",
             s.psi32, s.ahe_list32, s.disp_info32, kScreenW, kScreenH);
@@ -274,12 +289,42 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
             }
             return 1u;
         }
+        case 0x1006u: {  // NtUserCallTwoParam(a, b, routine)
+            handled = true;
+            switch (r[2]) {
+                case 3u:  // GetMonitorInfoW device name (WCHAR[32])
+                    if (is_writable32(r[1], 64u)) {
+                        std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(r[1])), 0, 64u);
+                        write_u16_str(r[1], u"\\\\.\\DISPLAY1", 32u);
+                    }
+                    return 1u;
+                case 4u:  // RegisterLogonProcess
+                    return 1u;
+                case 5u:  // GetThreadDpiAwarenessContext
+                    return 0x10u;
+                default:
+                    return 0u;
+            }
+        }
         case 0x1011u: {  // NtGdiOpenDCW (returns HDC)
             handled = true;
             std::lock_guard<std::mutex> lk(s.mu);
             const u32 hdc = alloc_gdi_dc_locked(s, st);
             PN_INFO("[wp81-w32k] NtGdiOpenDCW -> hdc=0x%08x", hdc);
             return hdc;
+        }
+        case 0x1012u: {  // NtUserEnumDisplayDevices(pustrDev, iDevNum, lpDisplayDevice, dwFlags) -> NTSTATUS
+            handled = true;
+            if (r[1] != 0u) return 0xC0000001u;  // STATUS_UNSUCCESSFUL: end of device enumeration
+            const u32 dd = r[2];
+            if (!is_writable32(dd, 0x348u)) return st::ACCESS_VIOLATION;
+            std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(dd + 4u)), 0, 0x344u);
+            write_u16_str(dd + 0x004u, u"\\\\.\\DISPLAY1", 32u);
+            write_u16_str(dd + 0x044u, u"Microsoft Basic Render Driver", 128u);
+            write_u32(dd + 0x144u, 5u);  // DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE
+            write_u16_str(dd + 0x148u, u"PCI\\VEN_1414&DEV_008C", 128u);
+            write_u16_str(dd + 0x248u, u"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{504E5400-0001-4000-8000-000000000001}\\0000", 128u);
+            return st::SUCCESS;
         }
         case 0x1014u: {  // NtUserEnumDisplaySettings(pustrDev, iModeNum, lpDevMode, dwFlags) -> NTSTATUS
             handled = true;
@@ -299,6 +344,27 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
             write_u32(dm + 0xB0u, static_cast<u32>(kScreenH));  // dmPelsHeight
             write_u32(dm + 0xB4u, 0u);             // dmDisplayFlags
             write_u32(dm + 0xB8u, 60u);            // dmDisplayFrequency
+            return st::SUCCESS;
+        }
+        case 0x101bu: {  // NtDCompositionBeginFrame(hConn, pStats, pFrameIdOut) -> NTSTATUS
+            handled = true;
+            if (!is_writable32(r[2], 8u)) return st::ACCESS_VIOLATION;
+            const u64 fid = s.dcomp_frame_id.fetch_add(1, std::memory_order_relaxed);
+            write_u64(r[2], fid);
+            return st::SUCCESS;
+        }
+        case 0x101du:  // NtDCompositionConfirmFrame
+        case 0x1027u:  // NtDCompositionDiscardFrame
+        case 0x102au:  // NtDCompositionEnableMMCSS
+        case 0x1039u: { // NtDCompositionRetireFrame
+            handled = true;
+            return st::SUCCESS;
+        }
+        case 0x102du:  // NtDCompositionGetFrameLegacyTokens(pFrameId, pCountOut, pMoreOut, ...)
+        case 0x102fu: { // NtDCompositionGetFrameSurfaceUpdates(pFrameId, pCountOut, pMoreOut, ...)
+            handled = true;
+            if (r[1] && is_writable32(r[1], 4u)) write_u32(r[1], 0u);
+            if (r[2] && is_writable32(r[2], 4u)) write_u32(r[2], 0u);
             return st::SUCCESS;
         }
         case 0x1021u: {  // NtDCompositionCreateConnection(HANDLE hEvent, PHANDLE phConnection) -> NTSTATUS
@@ -1130,6 +1196,36 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
         case 0x10e8u: { // DestroyDCompositionHwndTarget
             handled = true;
             return st::SUCCESS;
+        }
+        case 0x10e9u: {  // NtUserDisplayConfigGetDeviceInfo
+            handled = true;
+            return call_win32k64("NtUserDisplayConfigGetDeviceInfo", {r[0]});
+        }
+        case 0x10eau:  // NtUserDisplayConfigSetDeviceInfo
+        case 0x10f0u: { // NtUserSetDisplayConfig
+            handled = true;
+            return st::SUCCESS;
+        }
+        case 0x10ebu: {  // NtUserGetDisplayConfigBufferSizes
+            handled = true;
+            return call_win32k64("NtUserGetDisplayConfigBufferSizes", {r[0], r[1], r[2]});
+        }
+        case 0x10ecu: {  // NtUserGetDpiForMonitorInternal(hMon, dpiType, pDpiX, pDpiY)
+            handled = true;
+            if (r[2] && is_writable32(r[2], 4u)) write_u32(r[2], 96u);
+            if (r[3] && is_writable32(r[3], 4u)) write_u32(r[3], 96u);
+            return 1u;
+        }
+        case 0x10edu: {  // NtUserGetProcessDpiAwarenessInternal(hProc, pOut)
+            handled = true;
+            if (!is_writable32(r[1], 4u)) return 0u;
+            std::lock_guard<std::mutex> lk(s.mu);
+            write_u32(r[1], s.dpi_awareness ? s.dpi_awareness : 2u);
+            return 1u;
+        }
+        case 0x10eeu: {  // NtUserQueryDisplayConfig
+            handled = true;
+            return call_win32k64("NtUserQueryDisplayConfig", {r[0], r[1], r[2], r[3], stack_arg32(sp, 0), stack_arg32(sp, 1), 0ull});
         }
         case 0x10ceu: {  // SetNavigationServiceSid(PSID) -> NTSTATUS
             handled = true;

@@ -409,7 +409,7 @@ NTSYS(NtUserDisplayConfigGetDeviceInfo) {
         *gp<u32>(p + 0x79C) = 1;  // line by line
         *gp<u32>(p + 0x7EC) = 6;  // the primary one, and no copy of another
         std::memcpy(gp<void>(p + 0x7A0), gp<void>(p + 0x66C), 16);
-        *gp<u64>(p + 0x7B0) = the_monitor();
+        *gp<u64>(p + 0x7B0) = wp81::active() ? 0x00010001ull : the_monitor();
         *gp<u32>(p + 0x7B8) = 8;  // bits per colour
         constexpr u32 kSrgb[] = {655, 338, 307, 614, 154, 61, 320, 337};  // red, green, blue, white: {x, y} / 1024
         std::memcpy(gp<void>(p + 0x7C0), kSrgb, sizeof kSrgb);
