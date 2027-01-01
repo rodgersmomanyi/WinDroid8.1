@@ -34,6 +34,35 @@ namespace pn::wp81 {
 
 namespace {
 
+struct SysTraceEntry {
+    u64 seq = 0;
+    u32 ssn = 0;
+    const char* name = nullptr;
+    u32 lr = 0;
+    u32 r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+    u32 ret = 0;
+};
+thread_local SysTraceEntry g_sys_ring[32]{};
+thread_local u32 g_sys_ring_pos = 0;
+thread_local u32 g_sys_ring_count = 0;
+
+void record_sys_ring(u64 seq, u32 ssn, const char* name, u32 lr, u32 r0, u32 r1, u32 r2, u32 r3, u32 ret) {
+    g_sys_ring[g_sys_ring_pos & 31u] = {seq, ssn, name, lr, r0, r1, r2, r3, ret};
+    ++g_sys_ring_pos;
+    if (g_sys_ring_count < 32u) ++g_sys_ring_count;
+}
+
+void dump_sys_ring() {
+    const u32 n = g_sys_ring_count;
+    const u32 start = g_sys_ring_pos - n;
+    for (u32 i = 0; i < n; ++i) {
+        const auto& e = g_sys_ring[(start + i) & 31u];
+        PN_INFO("[wp81-tail #%llu] ssn=0x%04x %s lr=0x%08x (r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x",
+                static_cast<unsigned long long>(e.seq), e.ssn, e.name ? e.name : "unknown",
+                e.lr, e.r0, e.r1, e.r2, e.r3, e.ret);
+    }
+}
+
 std::atomic<bool> g_active{false};
 std::atomic<u64> g_total_syscalls{0};
 std::atomic<u32> g_last_guest_pc{0};
@@ -619,14 +648,17 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         const u32 status = arg32(r, sp, 1);
         if (h == 0) {
             // RtlExitUserProcess calls NtTerminateProcess(NULL, status) first, then (-1, status).
-            PN_INFO("[wp81] NtTerminateProcess(NULL, status=0x%08x) -> continuing to self-exit", status);
+            PN_INFO("[wp81] NtTerminateProcess(NULL, status=0x%08x, lr=0x%08x) -> continuing to self-exit",
+                    status, st.lr_at_syscall);
             return st::SUCCESS;
         }
         if (h == 0xFFFFFFFFu) {
             st.terminated = true;
             st.process_terminated = true;
             st.exit_status = status;
-            PN_INFO("[wp81] NtTerminateProcess(self, status=0x%08x)", status);
+            PN_INFO("[wp81] NtTerminateProcess(self, status=0x%08x, lr=0x%08x, syscalls=%llu)",
+                    status, st.lr_at_syscall, static_cast<unsigned long long>(st.syscalls));
+            dump_sys_ring();
             return st::SUCCESS;
         }
         if (t_self) {
@@ -3301,14 +3333,16 @@ u32 dispatch_syscall32(u32 ssn, u32* r, u32 sp, Arm32State& st) {
     Slot32& slot = g_table[ssn];
     slot.hits.fetch_add(1, std::memory_order_relaxed);
     const char* name = slot.name ? slot.name : "unknown";
+    const u32 r0_in = r[0], r1_in = r[1], r2_in = r[2], r3_in = r[3];
 
     if ((ssn & 0xF000u) == 0x1000u) {
         bool handled = false;
         NTSTATUS s = dispatch_win32k32(ssn, name, r, sp, st, handled);
         if (handled) {
+            record_sys_ring(st.syscalls, ssn, name, st.lr_at_syscall, r0_in, r1_in, r2_in, r3_in, s);
             if (g_verbose >= 1 && st.syscalls <= 2500) {
                 std::fprintf(stderr, "[wp81-sys #%llu] ssn=0x%04x %s(r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x\n",
-                             static_cast<unsigned long long>(st.syscalls), ssn, name, r[0], r[1], r[2], r[3], s);
+                             static_cast<unsigned long long>(st.syscalls), ssn, name, r0_in, r1_in, r2_in, r3_in, s);
                 std::fflush(stderr);
             }
             return s;
@@ -3319,15 +3353,17 @@ u32 dispatch_syscall32(u32 ssn, u32* r, u32 sp, Arm32State& st) {
         bool handled = false;
         NTSTATUS s = handle_known_wp81(slot.name, r, sp, st, handled);
         if (handled) {
+            record_sys_ring(st.syscalls, ssn, name, st.lr_at_syscall, r0_in, r1_in, r2_in, r3_in, s);
             if (g_verbose >= 1 && st.syscalls <= 2500) {
                 std::fprintf(stderr, "[wp81-sys #%llu] ssn=0x%04x %s(r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x\n",
-                             static_cast<unsigned long long>(st.syscalls), ssn, name, r[0], r[1], r[2], r[3], s);
+                             static_cast<unsigned long long>(st.syscalls), ssn, name, r0_in, r1_in, r2_in, r3_in, s);
                 std::fflush(stderr);
             }
             return s;
         }
     }
 
+    record_sys_ring(st.syscalls, ssn, name, st.lr_at_syscall, r0_in, r1_in, r2_in, r3_in, st::NOT_IMPLEMENTED);
     if (!slot.missing_logged.exchange(true)) {
         PN_INFO("[wp81-missing] ssn=0x%04x name=%s lr=0x%08x r0=%08x r1=%08x r2=%08x r3=%08x",
                 ssn, name, st.lr_at_syscall, r[0], r[1], r[2], r[3]);
