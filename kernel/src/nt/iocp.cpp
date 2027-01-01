@@ -20,6 +20,7 @@
 #include "../ke.hpp"
 #include "../thread.hpp"
 #include "../win32k/session.hpp"
+#include "../wp81/wp81.hpp"
 #include "alpc.hpp"
 
 namespace pn {
@@ -229,8 +230,14 @@ void* async_main(void*) {
             lk.unlock();
             for (auto& [f, n] : spawn) {
                 for (u32 k = 0; k < n; ++k) {
-                    std::shared_ptr<Thread> th;
-                    NTSTATUS s = create_thread(f->start, f->param, false, f->stack_reserve, f->stack_commit, th);
+                    NTSTATUS s;
+                    if (wp81::active()) {
+                        s = wp81::spawn_arm32_thread(static_cast<u32>(f->start), static_cast<u32>(f->param),
+                                                     static_cast<u32>(f->stack_reserve), 0, nullptr);
+                    } else {
+                        std::shared_ptr<Thread> th;
+                        s = create_thread(f->start, f->param, false, f->stack_reserve, f->stack_commit, th);
+                    }
                     if (!nt_success(s)) {
                         std::lock_guard g(wait_mutex());
                         f->total--;

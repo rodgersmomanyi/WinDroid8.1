@@ -8,6 +8,7 @@
 
 #include <unistd.h>
 
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -284,6 +285,15 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 /*sp*/, Ar
             PN_INFO("[wp81-w32k] NtDCompositionCreateDwmChannel -> chan=0x%08x", h_chan);
             return st::SUCCESS;
         }
+        case 0x1025u: {  // NtDCompositionDestroyChannel(HANDLE hChannel) -> NTSTATUS
+            handled = true;
+            const u32 h_chan = r[0];
+            if (t_self && h_chan) {
+                handles().close(h_chan);
+            }
+            PN_INFO("[wp81-w32k] NtDCompositionDestroyChannel(chan=0x%08x) -> 0", h_chan);
+            return st::SUCCESS;
+        }
         case 0x1026u: {  // NtDCompositionDestroyConnection(HANDLE hConnection) -> NTSTATUS
             handled = true;
             const u32 h_conn = r[0];
@@ -301,6 +311,16 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 /*sp*/, Ar
             handled = true;
             if (r[1] && is_writable32(r[1], 4)) write_u32(r[1], 0u);
             if (r[2] && is_writable32(r[2], 4)) write_u32(r[2], 0u);
+            return st::SUCCESS;
+        }
+        case 0x1045u: {  // NtDCompositionSubmitDWMBatch(HANDLE hChannel, PVOID pBatch) -> NTSTATUS
+            handled = true;
+            static std::atomic<u32> s_batches{0};
+            const u32 n = s_batches.fetch_add(1, std::memory_order_relaxed);
+            if (n < 10u) {
+                PN_INFO("[wp81-w32k] NtDCompositionSubmitDWMBatch(chan=0x%08x batch=0x%08x) #%u -> 0",
+                        r[0], r[1], n + 1u);
+            }
             return st::SUCCESS;
         }
         case 0x10a9u: {  // D3DKMTSetProcessSchedulingPriorityClass(hProc, prio) -> NTSTATUS

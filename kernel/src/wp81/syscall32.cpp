@@ -2237,35 +2237,138 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         return s;
     }
     if (std::strcmp(name, "NtCreateWorkerFactory") == 0) {
-        // Store ARM32 worker factory metadata so NtReleaseWorkerFactoryWorker / SetInfo can spawn
-        // real ARM32 Dynarmic worker threads on demand.
-        struct Wp81WorkerFactory : Object {
-            Wp81WorkerFactory() : Object(ObjType::WorkerFactory) {}
-            u64 port_handle = 0;
-            u32 start_routine = 0;
-            u32 start_param = 0;
-            u32 stack_reserve = 0;
-            std::atomic<u32> workers{0};
-            std::atomic<u32> pending_releases{0};
-            std::mutex mu;
-            std::condition_variable cv;
-        };
-        auto f = std::make_shared<Wp81WorkerFactory>();
-        f->kind = "wp81_wf";
-        f->port_handle = expand_handle(arg32(r, sp, 3));
-        f->start_routine = arg32(r, sp, 5);
-        f->start_param = arg32(r, sp, 6);
-        f->stack_reserve = arg32(r, sp, 8);
         const u32 h_ptr = arg32(r, sp, 0);
-        const u64 h = handles().insert(f, arg32(r, sp, 1));
-        if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(h));
-        return st::SUCCESS;
+        auto* h64 = scratch.alloc<u64>(1);
+        if (!h64) return st::NO_MEMORY;
+        *h64 = 0;
+        NTSTATUS s = call_nt64(name, {
+            reinterpret_cast<u64>(h64),
+            arg32(r, sp, 1),
+            widen_oa(arg32(r, sp, 2)),
+            expand_handle(arg32(r, sp, 3)),
+            expand_handle(arg32(r, sp, 4)),
+            arg32(r, sp, 5),
+            arg32(r, sp, 6),
+            arg32(r, sp, 7),
+            arg32(r, sp, 8),
+            arg32(r, sp, 9),
+        });
+        if (nt_success(s) && h_ptr && is_writable_mem32(h_ptr, 4)) {
+            write_u32(h_ptr, static_cast<u32>(*h64));
+        }
+        return s;
     }
-    if (std::strcmp(name, "NtSetInformationWorkerFactory") == 0 ||
-        std::strcmp(name, "NtReleaseWorkerFactoryWorker") == 0 ||
-        std::strcmp(name, "NtShutdownWorkerFactory") == 0 ||
-        std::strcmp(name, "NtWorkerFactoryWorkerReady") == 0 ||
-        std::strcmp(name, "NtNotifyChangeSession") == 0) {
+    if (std::strcmp(name, "NtSetInformationWorkerFactory") == 0) {
+        const u64 wf = expand_handle(arg32(r, sp, 0));
+        const u32 cls = arg32(r, sp, 1);
+        const u32 info = arg32(r, sp, 2);
+        const u32 len = arg32(r, sp, 3);
+        if (cls == 10) {  // WorkerFactoryStackInformation: {u32 reserve, u32 commit} -> u64[2]
+            if (len != 8 || !info || !is_valid_mem32(info, 8)) return st::INFO_LENGTH_MISMATCH;
+            auto* info64 = scratch.alloc<u64>(2);
+            if (!info64) return st::NO_MEMORY;
+            info64[0] = read_u32(info + 0);
+            info64[1] = read_u32(info + 4);
+            return call_nt64(name, {wf, 10, reinterpret_cast<u64>(info64), 16});
+        }
+        return call_nt64(name, {wf, cls, info, len});
+    }
+    if (std::strcmp(name, "NtQueryInformationWorkerFactory") == 0) {
+        const u64 wf = expand_handle(arg32(r, sp, 0));
+        const u32 cls = arg32(r, sp, 1);
+        const u32 buf = arg32(r, sp, 2);
+        const u32 len = arg32(r, sp, 3);
+        const u32 ret_ptr = arg32(r, sp, 4);
+        if (cls == 7) {  // WorkerFactoryBasicInformation
+            constexpr u32 kSize32 = 0x60;
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, kSize32);
+            if (len < 0x58 || !buf || !is_writable_mem32(buf, std::min(len, kSize32))) {
+                return st::INFO_LENGTH_MISMATCH;
+            }
+            auto* tmp = scratch.alloc<u8>(0x78);
+            auto* ret64 = scratch.alloc<u32>(1);
+            if (!tmp || !ret64) return st::NO_MEMORY;
+            std::memset(tmp, 0, 0x78);
+            *ret64 = 0;
+            NTSTATUS s = call_nt64(name, {wf, 7, reinterpret_cast<u64>(tmp), 0x78, reinterpret_cast<u64>(ret64)});
+            if (!nt_success(s)) return s;
+            std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), 0, std::min(len, kSize32));
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), tmp, 0x38);
+            auto rd64 = [&](u32 off) -> u32 {
+                u64 v = 0;
+                std::memcpy(&v, tmp + off, 8);
+                return static_cast<u32>(v);
+            };
+            auto rd32 = [&](u32 off) -> u32 {
+                u32 v = 0;
+                std::memcpy(&v, tmp + off, 4);
+                return v;
+            };
+            write_u32(buf + 0x40, rd64(0x48));  // StartRoutine
+            write_u32(buf + 0x44, rd64(0x50));  // StartParameter
+            write_u32(buf + 0x48, rd64(0x58));  // ProcessId
+            write_u32(buf + 0x4C, rd64(0x60));  // StackReserve
+            write_u32(buf + 0x50, rd64(0x68));  // StackCommit
+            write_u32(buf + 0x54, rd32(0x70));  // LastThreadCreationStatus
+            return st::SUCCESS;
+        }
+        return st::INVALID_INFO_CLASS;
+    }
+    if (std::strcmp(name, "NtWaitForWorkViaWorkerFactory") == 0) {
+        const u64 wf = expand_handle(arg32(r, sp, 0));
+        const u32 out32 = arg32(r, sp, 1);
+        const u32 count = std::min<u32>(std::max<u32>(1, arg32(r, sp, 2)), 64u);
+        const u32 ret_ptr = arg32(r, sp, 3);
+        const u32 def32 = arg32(r, sp, 4);
+        u64 def64_addr = 0;
+        if (def32 && is_valid_mem32(def32, 16)) {
+            auto* def64 = scratch.alloc<u8>(24);
+            if (!def64) return st::NO_MEMORY;
+            std::memset(def64, 0, 24);
+            const u64 msg = static_cast<u64>(read_u32(def32 + 0x00));
+            const u64 port = expand_handle(read_u32(def32 + 0x04));
+            const u32 msg_flags = read_u32(def32 + 0x08) | 0x80000000u;  // kFrom32
+            const u32 flags = read_u32(def32 + 0x0C);
+            std::memcpy(def64 + 0x00, &msg, 8);
+            std::memcpy(def64 + 0x08, &port, 8);
+            std::memcpy(def64 + 0x10, &msg_flags, 4);
+            std::memcpy(def64 + 0x14, &flags, 4);
+            def64_addr = reinterpret_cast<u64>(def64);
+        }
+        auto* out64 = scratch.alloc<u64>(count * 4);
+        auto* rem = scratch.alloc<u32>(1);
+        if (!out64 || !rem) return st::NO_MEMORY;
+        *rem = 0;
+        NTSTATUS s = call_nt64(name, {
+            wf,
+            reinterpret_cast<u64>(out64),
+            count,
+            reinterpret_cast<u64>(rem),
+            def64_addr,
+        });
+        if (s == st::SUCCESS) {
+            const u32 n = std::min(*rem, count);
+            for (u32 i = 0; i < n; ++i) {
+                const u32 dst = out32 + i * 16;
+                if (is_writable_mem32(dst, 16)) {
+                    write_u32(dst + 0, static_cast<u32>(out64[i * 4 + 0]));
+                    write_u32(dst + 4, static_cast<u32>(out64[i * 4 + 1]));
+                    write_u32(dst + 8, static_cast<u32>(out64[i * 4 + 2]));
+                    write_u32(dst + 12, static_cast<u32>(out64[i * 4 + 3]));
+                }
+            }
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, n);
+        }
+        return s;
+    }
+    if (std::strcmp(name, "NtReleaseWorkerFactoryWorker") == 0 ||
+        std::strcmp(name, "NtWorkerFactoryWorkerReady") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0))});
+    }
+    if (std::strcmp(name, "NtShutdownWorkerFactory") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1)});
+    }
+    if (std::strcmp(name, "NtNotifyChangeSession") == 0) {
         return st::SUCCESS;
     }
     if (std::strcmp(name, "NtCreateThreadEx") == 0) {
