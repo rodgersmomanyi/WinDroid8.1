@@ -23,8 +23,9 @@ namespace pn {
 
 constexpr u32 kConfigMagic = 0x1A2B3C4D;
 constexpr u32 kRegisterChange = 0x10500, kResolveProviders = 0x20000, kEnumFunctions = 0x10202, kEnumProviders = 0x10302, kProviderRegistration = 2;
-constexpr u32 kIoctlRandom = 0x390004, kIoctlRandomRekey = 0x390008, kIoctlConfig = 0x390400;
+constexpr u32 kIoctlRandom = 0x390004, kIoctlRandomRekey = 0x390008, kIoctlConfig = 0x390400, kIoctlConfig32 = 0x390402;
 constexpr u64 kNull = ~0ull;
+constexpr u32 kNull32 = 0xFFFFFFFFu;
 
 // Interfaces of bcrypt.h.
 enum : u32 { kCipher = 1, kHash, kAsymmetric, kSecret, kSignature, kRng, kKdf, kKeyStorage = 0x10001, kSchannel };
@@ -94,6 +95,18 @@ static NTSTATUS answer(const Reply& r, u64 out, u32 out_len, u64& info) {
 // A string in the request: false if its offset is outside or it has no end.
 static bool request_text(u64 in, u32 len, u64 offset, std::u16string& out, bool& given) {
     given = offset != kNull;
+    if (!given) return true;
+    for (; offset + 2 <= len; offset += 2) {
+        char16_t ch = *gp<u16>(in + offset);
+        if (!ch) return true;
+        out += ch;
+    }
+    return false;
+}
+
+// A string in the request (32-bit offset variant): false if its offset is outside or it has no end.
+static bool request_text32(u64 in, u32 len, u32 offset, std::u16string& out, bool& given) {
+    given = offset != kNull32;
     if (!given) return true;
     for (; offset + 2 <= len; offset += 2) {
         char16_t ch = *gp<u16>(in + offset);
@@ -256,6 +269,146 @@ static NTSTATUS enum_names(u64 in, u32 in_len, u64 out, u32 out_len, u64& info, 
     return answer(r, out, out_len, info);
 }
 
+static u32 put_names32(Reply& r, const std::vector<std::u16string>& names) {
+    u32 list = static_cast<u32>(r.reserve(names.size() * 4));
+    for (size_t i = 0; i < names.size(); i++) {
+        u32 at = static_cast<u32>(r.text(names[i].c_str()));  // before put(): it moves the buffer
+        r.put<u32>(list + i * 4, at);
+    }
+    return list;
+}
+
+static NTSTATUS resolve_providers32(u64 in, u32 in_len, u64 out, u32 out_len, u64& info) {
+    if (in_len < 0x20) return st::INVALID_PARAMETER;
+    u32 interface = *gp<u32>(in + 0x0C), mode = *gp<u32>(in + 0x18);
+    std::u16string function, provider;
+    bool has_function, has_provider;
+    if (!request_text32(in, in_len, *gp<u32>(in + 0x10), function, has_function) ||
+        !request_text32(in, in_len, *gp<u32>(in + 0x14), provider, has_provider))
+        return st::INVALID_PARAMETER;
+
+    std::vector<Algorithm> found;
+    for (const Algorithm& a : kAlgorithms) {
+        if (interface && a.interface != interface) continue;
+        if (has_function && !same_name(function, a.name)) continue;
+        if (has_provider && !same_name(provider, provider_of(a.interface).name)) continue;
+        if (!has_function && a.interface == kRng && !same_name(u"RNG", a.name)) continue;
+        if (!interface && has_function && !found.empty()) break;
+        found.push_back(a);
+    }
+    if (found.empty()) {
+        PN_INFO("[ksec] no provider32 for %s, interface %x", narrow(function).c_str(), interface);
+        return 0xC0000225;  // STATUS_NOT_FOUND
+    }
+
+    Reply r;
+    u32 refs = static_cast<u32>(r.reserve(8));
+    u32 list = static_cast<u32>(r.reserve(found.size() * 4));
+    r.put<u32>(refs + 0, static_cast<u32>(found.size()));
+    r.put<u32>(refs + 4, list);
+    for (size_t i = 0; i < found.size(); i++) {
+        Provider p = provider_of(found[i].interface);
+        u32 ref = static_cast<u32>(r.reserve(0x1C));
+        u32 image = static_cast<u32>(r.reserve(8));
+        u32 fn_off = static_cast<u32>(r.text(found[i].name));
+        u32 pn_off = static_cast<u32>(r.text(p.name));
+        u32 img_off = static_cast<u32>(r.text(p.image));
+        r.put<u32>(list + i * 4, ref);
+        r.put<u32>(ref + 0x00, found[i].interface);
+        r.put<u32>(ref + 0x04, fn_off);
+        r.put<u32>(ref + 0x08, pn_off);
+        r.put<u32>(ref + 0x0C, 0);        // cProperties
+        r.put<u32>(ref + 0x10, kNull32);  // rgpProperties
+        r.put<u32>(ref + 0x14, mode != 2 ? image : kNull32);
+        r.put<u32>(ref + 0x18, kNull32);  // pKM
+        r.put<u32>(image + 0x00, img_off);
+        r.put<u32>(image + 0x04, 0);
+    }
+    return answer(r, out, out_len, info);
+}
+
+static NTSTATUS provider_registration32(u64 in, u32 in_len, u64 out, u32 out_len, u64& info) {
+    if (in_len < 0x14) return st::INVALID_PARAMETER;
+    std::u16string provider;
+    bool given;
+    if (!request_text32(in, in_len, *gp<u32>(in + 0x08), provider, given) || !given) return st::INVALID_PARAMETER;
+    u32 mode = *gp<u32>(in + 0x0C), wanted = *gp<u32>(in + 0x10);
+    std::u16string path = u"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Cryptography\\Providers\\" + provider;
+    Reply r;
+    u32 head = static_cast<u32>(r.reserve(0x10));
+    r.put<u32>(head + 0x04, kNull32);
+    bool any = false;
+    RegistryLock lock;
+    for (u32 kernel = 0; kernel < 2; kernel++) {
+        r.put<u32>(head + 0x08 + kernel * 4, kNull32);
+        if (mode == (kernel ? 1u : 2u)) continue;  // CRYPT_UM, CRYPT_KM
+        std::shared_ptr<RegNode> key;
+        if (!nt_success(reg_open(path + (kernel ? u"\\KM" : u"\\UM"), false, key))) continue;
+        const RegValue* file = reg_value(*key, u"Image");
+        if (!file) continue;
+        std::u16string image(reinterpret_cast<const char16_t*>(file->data.data()), file->data.size() / 2);
+        reg_load(*key);
+        std::vector<RegNode*> interfaces;
+        for (auto& k : key->kids)
+            if (u32 id = static_cast<u32>(std::strtoul(narrow(k->name).c_str(), nullptr, 16)); id && (!wanted || id == wanted))
+                interfaces.push_back(k.get());
+        if (interfaces.empty()) continue;
+        any = true;
+        u32 reg = static_cast<u32>(r.reserve(0x0C));
+        u32 list = static_cast<u32>(r.reserve(interfaces.size() * 4));
+        u32 text = static_cast<u32>(r.text(image.c_str()));
+        r.put<u32>(head + 0x08 + kernel * 4, reg);
+        r.put<u32>(reg + 0x00, text);
+        r.put<u32>(reg + 0x04, static_cast<u32>(interfaces.size()));
+        r.put<u32>(reg + 0x08, list);
+        for (size_t i = 0; i < interfaces.size(); i++) {
+            RegNode& k = *interfaces[i];
+            const RegValue* flags = reg_value(k, u"Flags");
+            auto names = names_in(reg_value(k, u"Functions"));
+            u32 at = static_cast<u32>(r.reserve(0x10));
+            u32 functions = put_names32(r, names);
+            r.put<u32>(list + i * 4, at);
+            r.put<u32>(at + 0x00, static_cast<u32>(std::strtoul(narrow(k.name).c_str(), nullptr, 16)));
+            r.put<u32>(at + 0x04, flags && flags->data.size() >= 4 ? *reinterpret_cast<const u32*>(flags->data.data()) : 0);
+            r.put<u32>(at + 0x08, static_cast<u32>(names.size()));
+            r.put<u32>(at + 0x0C, functions);
+        }
+    }
+    return any ? answer(r, out, out_len, info) : 0xC0000225;  // STATUS_NOT_FOUND
+}
+
+static NTSTATUS enum_names32(u64 in, u32 in_len, u64 out, u32 out_len, u64& info, bool providers) {
+    if (in_len < 0x18) return st::INVALID_PARAMETER;
+    std::u16string context, function;
+    bool given, has_function;
+    if (!request_text32(in, in_len, *gp<u32>(in + 0x0C), context, given) ||
+        !request_text32(in, in_len, *gp<u32>(in + 0x14), function, has_function) || (providers && !has_function))
+        return st::INVALID_PARAMETER;
+    u32 interface = *gp<u32>(in + 0x10);
+    char number[16];
+    std::snprintf(number, sizeof number, "\\%08X", interface);
+    std::u16string path = u"\\REGISTRY\\MACHINE\\SYSTEM\\CurrentControlSet\\Control\\Cryptography\\Configuration\\";
+    path += *gp<u32>(in + 0x08) == 2 ? u"Domain\\" : u"Local\\";
+    path += (given ? context : u"Default") + widen(number);
+    if (providers) path += u"\\" + function;
+    std::vector<std::u16string> names;
+    {
+        RegistryLock lock;
+        std::shared_ptr<RegNode> key;
+        const RegValue* v = nullptr;
+        if (nt_success(reg_open(path, false, key))) v = reg_value(*key, providers ? u"Providers" : u"Functions");
+        if (!v && !providers) return 0xC0000225;  // STATUS_NOT_FOUND
+        names = names_in(v);
+    }
+    if (providers && names.empty()) names.push_back(provider_of(interface).name);
+    Reply r;
+    u32 head = static_cast<u32>(r.reserve(8));
+    u32 list = put_names32(r, names);
+    r.put<u32>(head + 0, static_cast<u32>(names.size()));
+    r.put<u32>(head + 4, list);
+    return answer(r, out, out_len, info);
+}
+
 std::optional<NTSTATUS> ksec_vm(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64& info);  // ksecvm.cpp
 
 NTSTATUS ksec_ioctl(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64& info) {
@@ -289,6 +442,17 @@ NTSTATUS ksec_ioctl(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64& inf
         if (function == kEnumProviders) return enum_names(in, in_len, out, out_len, info, true);
         PN_REFUSED("[ksec] configuration function %x not supported", function);
         for (u32 i = 8; i + 8 <= in_len; i += 8) PN_TRACE("    +%02x: %016llx", i, (unsigned long long)*gp<u64>(in + i));
+        return st::NOT_SUPPORTED;
+    }
+    if (code == kIoctlConfig32 && in_len >= 8 && *gp<u32>(in) == kConfigMagic) {
+        u32 function = *gp<u32>(in + 4);
+        if (function == kRegisterChange) return st::SUCCESS;
+        if (function == kResolveProviders) return resolve_providers32(in, in_len, out, out_len, info);
+        if (function == kProviderRegistration) return provider_registration32(in, in_len, out, out_len, info);
+        if (function == kEnumFunctions) return enum_names32(in, in_len, out, out_len, info, false);
+        if (function == kEnumProviders) return enum_names32(in, in_len, out, out_len, info, true);
+        PN_REFUSED("[ksec] configuration32 function %x not supported", function);
+        for (u32 i = 8; i + 4 <= in_len; i += 4) PN_TRACE("    +%02x: %08x", i, *gp<u32>(in + i));
         return st::NOT_SUPPORTED;
     }
     if (auto s = ksec_vm(code, in, in_len, out, out_len, info)) return *s;
