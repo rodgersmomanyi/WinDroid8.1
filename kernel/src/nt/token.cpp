@@ -19,6 +19,7 @@
 #include "../ke.hpp"
 #include "../vm.hpp"
 #include "../win32k/session.hpp"
+#include "../wp81/wp81.hpp"
 
 namespace pn {
 
@@ -231,7 +232,14 @@ void set_thread_token(Thread& th, std::shared_ptr<Object> t) {
     }
     th.token = std::move(t);
     // A thread of another process is not changed here (NtSetInformationThread refuses it), and one that has ended has no TEB.
-    if (th.remote || !AddressSpace::get().writable(th.teb, 0x1800)) return;
+    if (th.remote) return;
+    if (wp81::active()) {
+        if (!AddressSpace::get().writable(th.teb, 0x1000)) return;
+        *gp<u32>(th.teb + 0xF7C) = th.token ? 1 : 0;  // TEB32.IsImpersonating
+        *gp<u32>(th.teb + 0xFC8) = 0;                 // TEB32.MuiImpersonation
+        return;
+    }
+    if (!AddressSpace::get().writable(th.teb, 0x1800)) return;
     *gp<u32>(th.teb + 0x179C) = th.token ? 1 : 0;  // IsImpersonating
     *gp<u32>(th.teb + 0x17E8) = 0;                 // MuiImpersonation
 }

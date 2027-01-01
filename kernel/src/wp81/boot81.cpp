@@ -1586,6 +1586,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
     bool saw_shutdown = false;
     bool saw_lsa = false;
     bool saw_epmapper = false;
+    bool saw_coreui = false;
     bool saw_flip = false;
     bool started_mobileui = false;
     bool started_starthost = false;
@@ -1613,6 +1614,10 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
         if (!saw_epmapper && has_port(u"\\RPC Control\\epmapper")) {
             saw_epmapper = true;
             push_line("EPMAPPER / RPCSS LIVE", "PORT: \\RPC CONTROL\\EPMAPPER");
+        }
+        if (!saw_coreui && has_port(u"\\BaseNamedObjects\\CoreUIRegistrar")) {
+            saw_coreui = true;
+            push_line("COREUIREGISTRAR LIVE", "PORT: \\BASENAMEDOBJECTS\\COREUIREGISTRAR");
         }
 
         if (!started_mobileui && (saw_epmapper || ticks_since_start >= 80)) {

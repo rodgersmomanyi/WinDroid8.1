@@ -2180,6 +2180,13 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &tbi, sizeof(tbi));
             return st::SUCCESS;
         }
+        if (cls == 1) {  // ThreadTimes (32 bytes, identical 32/64)
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 32);
+            if (len < 32 || !is_writable_mem32(buf, 32)) return st::INFO_LENGTH_MISMATCH;
+            u64 times[4] = {0, 0, 10000, 10000};
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), times, sizeof(times));
+            return st::SUCCESS;
+        }
         if (cls == 9) {  // ThreadQuerySetWin32StartAddress (4 bytes)
             if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 4);
             if (len < 4 || !is_writable_mem32(buf, 4)) return st::INFO_LENGTH_MISMATCH;
@@ -3308,11 +3315,31 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         return call_nt64(name, {widen_oa(arg32(r, sp, 0)), widen_oa(arg32(r, sp, 1)), arg32(r, sp, 2)});
     }
     if (std::strcmp(name, "NtLoadKeyEx") == 0) {
-        return call_nt64(name, {
+        const u32 h_ptr = arg32(r, sp, 6);
+        u64* h64 = h_ptr ? scratch.alloc<u64>(1) : nullptr;
+        if (h_ptr && !h64) return st::NO_MEMORY;
+        if (h64) *h64 = 0;
+        NTSTATUS s = call_nt64(name, {
             widen_oa(arg32(r, sp, 0)), widen_oa(arg32(r, sp, 1)), arg32(r, sp, 2),
             expand_handle(arg32(r, sp, 3)), expand_handle(arg32(r, sp, 4)), arg32(r, sp, 5),
-            arg32(r, sp, 6), arg32(r, sp, 7),
+            reinterpret_cast<u64>(h64), narrow_iosb(arg32(r, sp, 7)),
         });
+        if (nt_success(s) && h_ptr && h64 && is_writable_mem32(h_ptr, 4)) {
+            write_u32(h_ptr, static_cast<u32>(*h64));
+        }
+        return s;
+    }
+    if (std::strcmp(name, "NtUnloadKey") == 0) {
+        return call_nt64(name, {widen_oa(arg32(r, sp, 0))});
+    }
+    if (std::strcmp(name, "NtUnloadKey2") == 0) {
+        return call_nt64(name, {widen_oa(arg32(r, sp, 0)), arg32(r, sp, 1)});
+    }
+    if (std::strcmp(name, "NtUnloadKeyEx") == 0) {
+        return call_nt64(name, {widen_oa(arg32(r, sp, 0)), expand_handle(arg32(r, sp, 1))});
+    }
+    if (std::strcmp(name, "NtLoadDriver") == 0 || std::strcmp(name, "NtUnloadDriver") == 0) {
+        return call_nt64(name, {widen_ustr(arg32(r, sp, 0))});
     }
     if (std::strcmp(name, "NtCreateUserProcess") == 0) {
         const u32 p_out = arg32(r, sp, 0);
@@ -3579,6 +3606,11 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     if (std::strcmp(name, "NtQueryWnfStateData") == 0 ||
         std::strcmp(name, "NtQueryWnfStateNameInformation") == 0 ||
         std::strcmp(name, "NtSubscribeWnfStateChange") == 0 ||
+        std::strcmp(name, "NtUnsubscribeWnfStateChange") == 0 ||
+        std::strcmp(name, "NtGetCompleteWnfStateSubscription") == 0 ||
+        std::strcmp(name, "NtCreateWnfStateName") == 0 ||
+        std::strcmp(name, "NtDeleteWnfStateName") == 0 ||
+        std::strcmp(name, "NtDeleteWnfStateData") == 0 ||
         std::strcmp(name, "NtUpdateWnfStateData") == 0) {
         return call_nt64(name, {
             arg32(r, sp, 0), arg32(r, sp, 1), arg32(r, sp, 2),
@@ -3741,7 +3773,19 @@ u32 dispatch_syscall32(u32 ssn, u32* r, u32 sp, Arm32State& st) {
         NTSTATUS s = handle_known_wp81(slot.name, r, sp, st, handled);
         if (handled) {
             record_sys_ring(st.syscalls, ssn, name, st.lr_at_syscall, r0_in, r1_in, r2_in, r3_in, s);
-            if (s == st::INVALID_INFO_CLASS || s == st::NOT_IMPLEMENTED) {
+            const bool interesting_err =
+                s == st::INVALID_INFO_CLASS || s == st::NOT_IMPLEMENTED ||
+                s == st::ACCESS_DENIED || s == st::PRIVILEGE_NOT_HELD ||
+                s == st::BAD_IMPERSONATION_LEVEL || s == st::BAD_TOKEN_TYPE ||
+                s == st::INVALID_PARAMETER ||
+                (!nt_success(s) && s != st::BUFFER_TOO_SMALL && s != st::OBJECT_NAME_NOT_FOUND && s != st::NO_TOKEN &&
+                 (std::strcmp(name, "NtFilterToken") == 0 ||
+                  std::strcmp(name, "NtDuplicateToken") == 0 ||
+                  std::strcmp(name, "NtSetInformationToken") == 0 ||
+                  std::strcmp(name, "NtLoadKey") == 0 ||
+                  std::strcmp(name, "NtLoadKey2") == 0 ||
+                  std::strcmp(name, "NtLoadKeyEx") == 0));
+            if (interesting_err) {
                 static std::atomic<u32> s_err_logs{0};
                 if (s_err_logs.fetch_add(1, std::memory_order_relaxed) < 64u) {
                     PN_INFO("[wp81-err #%llu] ssn=0x%04x %s lr=0x%08x (r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x",
