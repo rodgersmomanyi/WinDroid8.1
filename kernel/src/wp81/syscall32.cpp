@@ -864,8 +864,18 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             write_u32(buf + 12, 65536u);  // PeakCommitment
             return st::SUCCESS;
         }
-        if (t_self && (cls == 0x02 || cls == 0x03 || cls == 0x07 || cls == 0x08 || cls == 0x24 ||
-                       cls == 0x2C || cls == 0x5A || cls == 0x66 || cls == 0x69)) {
+        if (cls == 0x62) {  // SystemSystemPartitionInformation
+            return st::OBJECT_NAME_NOT_FOUND;
+        }
+        if (cls == 0x9D) {  // SystemManufacturingInformation32 {u64 options; UnicodeString32 profile;}
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, 16u);
+            if (len < 16u || !is_writable_mem32(buf, 16u)) return st::INFO_LENGTH_MISMATCH;
+            std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), 0, 16u);
+            return st::SUCCESS;
+        }
+        if (t_self && (cls == 0x02 || cls == 0x03 || cls == 0x07 || cls == 0x08 || cls == 0x09 ||
+                       cls == 0x1C || cls == 0x24 || cls == 0x2C || cls == 0x53 || cls == 0x5A ||
+                       cls == 0x66 || cls == 0x69 || cls == 0xB6)) {
             Handler fn = find_syscall_handler("NtQuerySystemInformation");
             if (fn) {
                 ucontext_t uc{};
@@ -991,6 +1001,50 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(us.Buffer + s.size() * 2)), &nul, 2);
             return st::SUCCESS;
         };
+        auto put_sec_img32 = [&](const SectionImageInformation& src) -> NTSTATUS {
+            struct SecImg32 {
+                u32 TransferAddress;
+                u32 ZeroBits;
+                u32 MaximumStackSize;
+                u32 CommittedStackSize;
+                u32 SubSystemType;
+                u16 SubSystemMinorVersion;
+                u16 SubSystemMajorVersion;
+                u16 MinorOperatingSystemVersion;
+                u16 MajorOperatingSystemVersion;
+                u16 ImageCharacteristics;
+                u16 DllCharacteristics;
+                u16 Machine;
+                u8 ImageContainsCode;
+                u8 ImageFlags;
+                u32 LoaderFlags;
+                u32 ImageFileSize;
+                u32 CheckSum;
+            };
+            static_assert(sizeof(SecImg32) == 0x30);
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, sizeof(SecImg32));
+            if (len < sizeof(SecImg32) || !is_writable_mem32(buf, sizeof(SecImg32))) return st::INFO_LENGTH_MISMATCH;
+            SecImg32 si{};
+            si.TransferAddress = static_cast<u32>(src.TransferAddress);
+            si.ZeroBits = src.ZeroBits;
+            si.MaximumStackSize = static_cast<u32>(src.MaximumStackSize);
+            si.CommittedStackSize = static_cast<u32>(src.CommittedStackSize);
+            si.SubSystemType = src.SubSystemType;
+            si.SubSystemMinorVersion = src.SubSystemMinorVersion;
+            si.SubSystemMajorVersion = src.SubSystemMajorVersion;
+            si.MinorOperatingSystemVersion = src.MinorOperatingSystemVersion;
+            si.MajorOperatingSystemVersion = src.MajorOperatingSystemVersion;
+            si.ImageCharacteristics = src.ImageCharacteristics;
+            si.DllCharacteristics = src.DllCharacteristics;
+            si.Machine = src.Machine;
+            si.ImageContainsCode = src.ImageContainsCode;
+            si.ImageFlags = src.ImageFlags;
+            si.LoaderFlags = src.LoaderFlags;
+            si.ImageFileSize = src.ImageFileSize;
+            si.CheckSum = src.CheckSum;
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &si, sizeof(si));
+            return st::SUCCESS;
+        };
         if (rp) {
             std::unique_lock lk(wait_mutex());
             const u32 exit_st = rp->status();
@@ -1012,6 +1066,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
                 case 0x18: return put_u32_info(0);
                 case 0x1A: return put_u32_info(0);
                 case 0x1B: return put_ustr32_info(device_path(rp->image_path));
+                case 0x25: return put_sec_img32(rp->image);
                 case 0x2B: {
                     const std::u16string& ip = rp->image_path;
                     return put_ustr32_info(ip.rfind(u"\\??\\", 0) == 0 ? ip.substr(4) : ip);
@@ -1035,6 +1090,18 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
                 std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), pbi, sizeof(pbi));
                 return st::SUCCESS;
             }
+            case 0x01: {  // ProcessQuotaLimits / ProcessQuotaLimitsEx (32-bit: 0x20 or 0x38 bytes)
+                const u32 n = (len >= 0x38u) ? 0x38u : 0x20u;
+                if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, n);
+                if (len < 0x20u || !is_writable_mem32(buf, n)) return st::INFO_LENGTH_MISMATCH;
+                const u32 q[14] = {
+                    0xFFFFFFFFu, 0xFFFFFFFFu, 0x32000u, 0x159000u,
+                    0xFFFFFFFFu, 0u, 0xFFFFFFFFu, 0xFFFFFFFFu,
+                    0u, 0u, 0u, 0u, 0u, 0u,
+                };
+                std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), q, n);
+                return st::SUCCESS;
+            }
             case 0x07: return put_u32_info(0);          // ProcessDebugPort
             case 0x0C: return put_u32_info(0);          // ProcessDefaultHardErrorMode
             case 0x14: return put_u32_info(static_cast<u32>(handles().snapshot().size()));  // ProcessHandleCount
@@ -1049,6 +1116,16 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
                 const u32 pid_c = static_cast<u32>(process().pid ? process().pid : static_cast<u64>(getpid()) * 8u);
                 const u32 cookie = (pid_c * 0x9E3779B1u) | 1u;
                 return put_u32_info(cookie);
+            }
+            case 0x25: {                                // ProcessImageInformation (32-bit: 0x30 bytes)
+                SectionImageInformation info = process().image;
+                if (info.Machine == 0) {
+                    if (auto sec = AddressSpace::get().section_at(process().image_base)) {
+                        info = image_information(sec->img);
+                        info.TransferAddress = process().image_base + sec->img.entry_rva;
+                    }
+                }
+                return put_sec_img32(info);
             }
             case 0x2B: {                                // ProcessImageFileNameWin32
                 const std::u16string& ip = process().image_path;
@@ -1818,7 +1895,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         const u32 buf = arg32(r, sp, 2);
         const u32 len = arg32(r, sp, 3);
         const u32 ret_ptr = arg32(r, sp, 4);
-        if (cls == 0) {  // ObjectBasicInformation (56 bytes, identical 32/64)
+        if (cls == 0 || cls == 4) {  // ObjectBasicInformation (56 bytes), ObjectHandleFlagInformation (2 bytes)
             return call_nt64(name, {h, cls, buf, len, ret_ptr});
         }
         auto obj = handles().get(h);
@@ -3478,7 +3555,11 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     }
     if (std::strcmp(name, "NtRaiseHardError") == 0) {
         const u32 status_code = arg32(r, sp, 0);
-        PN_INFO("[wp81] NtRaiseHardError(status=0x%08x)", status_code);
+        const u32 nparams = arg32(r, sp, 1);
+        const u32 params = arg32(r, sp, 3);
+        PN_INFO("[wp81] NtRaiseHardError(status=0x%08x lr=0x%08x nparams=%u params=0x%08x)",
+                status_code, st.lr_at_syscall, nparams, params);
+        dump_sys_ring();
         return st::SUCCESS;
     }
     if (std::strcmp(name, "NtContinue") == 0) {
@@ -3606,6 +3687,14 @@ u32 dispatch_syscall32(u32 ssn, u32* r, u32 sp, Arm32State& st) {
         NTSTATUS s = dispatch_win32k32(ssn, name, r, sp, st, handled);
         if (handled) {
             record_sys_ring(st.syscalls, ssn, name, st.lr_at_syscall, r0_in, r1_in, r2_in, r3_in, s);
+            if (s == st::INVALID_INFO_CLASS || s == st::NOT_IMPLEMENTED) {
+                static std::atomic<u32> s_err_logs{0};
+                if (s_err_logs.fetch_add(1, std::memory_order_relaxed) < 64u) {
+                    PN_INFO("[wp81-err #%llu] ssn=0x%04x %s lr=0x%08x (r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x",
+                            static_cast<unsigned long long>(st.syscalls), ssn, name, st.lr_at_syscall,
+                            r0_in, r1_in, r2_in, r3_in, s);
+                }
+            }
             if (g_verbose >= 1 && st.syscalls <= 2500) {
                 std::fprintf(stderr, "[wp81-sys #%llu] ssn=0x%04x %s(r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x\n",
                              static_cast<unsigned long long>(st.syscalls), ssn, name, r0_in, r1_in, r2_in, r3_in, s);
@@ -3620,6 +3709,14 @@ u32 dispatch_syscall32(u32 ssn, u32* r, u32 sp, Arm32State& st) {
         NTSTATUS s = handle_known_wp81(slot.name, r, sp, st, handled);
         if (handled) {
             record_sys_ring(st.syscalls, ssn, name, st.lr_at_syscall, r0_in, r1_in, r2_in, r3_in, s);
+            if (s == st::INVALID_INFO_CLASS || s == st::NOT_IMPLEMENTED) {
+                static std::atomic<u32> s_err_logs{0};
+                if (s_err_logs.fetch_add(1, std::memory_order_relaxed) < 64u) {
+                    PN_INFO("[wp81-err #%llu] ssn=0x%04x %s lr=0x%08x (r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x",
+                            static_cast<unsigned long long>(st.syscalls), ssn, name, st.lr_at_syscall,
+                            r0_in, r1_in, r2_in, r3_in, s);
+                }
+            }
             if (g_verbose >= 1 && st.syscalls <= 2500) {
                 std::fprintf(stderr, "[wp81-sys #%llu] ssn=0x%04x %s(r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x\n",
                              static_cast<unsigned long long>(st.syscalls), ssn, name, r0_in, r1_in, r2_in, r3_in, s);
