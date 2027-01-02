@@ -23,6 +23,7 @@
 #include "../spawn.hpp"
 #include "../syscall.hpp"
 #include "../vm.hpp"
+#include "../wp81/wp81.hpp"
 #include "protection.hpp"
 #include "token.hpp"
 
@@ -71,14 +72,29 @@ NTSTATUS free_own(u64 at) {
 
 bool is_lsass() { return process_token()->account == Account::System && upcase(process().image_path).ends_with(u":\\WINDOWS\\SYSTEM32\\LSASS.EXE"); }
 
+static u64 expand_ksec_handle(u32 h) {
+    return h >= 0xFFFFFFF0u ? static_cast<u64>(static_cast<i64>(static_cast<i32>(h))) : static_cast<u64>(h);
+}
+
 // {handle, process or 0 for the system's own table, package}: gives the process the same handle
-NTSTATUS duplicate(const u64* v, u32 in_len, u64 out, u32 out_len, u64& info) {
-    if (!v || in_len != 0x18 || !out) return st::INVALID_PARAMETER;
-    if (out_len < 8) return st::BUFFER_TOO_SMALL;
-    if (!v[1]) return st::NOT_SUPPORTED;  // for clients that are drivers
+NTSTATUS duplicate(u64 in, u32 in_len, u64 out, u32 out_len, u64& info) {
+    const bool is32 = wp81::active() && in_len == 0x0C;
+    if (!in || (!is32 && in_len != 0x18) || !out) return st::INVALID_PARAMETER;
+    if (out_len < (is32 ? 4u : 8u)) return st::BUFFER_TOO_SMALL;
+    u64 src_h = 0, proc_h = 0;
+    if (is32) {
+        const u32* v32 = gp<u32>(in);
+        src_h = expand_ksec_handle(v32[0]);
+        proc_h = expand_ksec_handle(v32[1]);
+    } else {
+        const u64* v = gp<u64>(in);
+        src_h = v[0];
+        proc_h = v[1];
+    }
+    if (!proc_h) return st::NOT_SUPPORTED;  // for clients that are drivers
     HandleEntry e;
-    auto p = remote_process(v[1]);
-    if (!p || !p->cell || !handles().entry(v[0], e)) return st::INVALID_HANDLE;
+    auto p = remote_process(proc_h);
+    if (!p || !p->cell || !handles().entry(src_h, e)) return st::INVALID_HANDLE;
     ke::Message q, a;
     SpecHandle h;
     h.access = e.access;
@@ -87,8 +103,13 @@ NTSTATUS duplicate(const u64* v, u32 in_len, u64 out, u32 out_len, u64& info) {
     q.objects.push_back(h);
     if (!ke::call(p->host_pid, q, a)) return st::PROCESS_IS_TERMINATING;
     if (!nt_success(a.status)) return a.status;
-    *gp<u64>(out) = a.a[0];
-    info = 8;
+    if (is32) {
+        *gp<u32>(out) = static_cast<u32>(a.a[0]);
+        info = 4;
+    } else {
+        *gp<u64>(out) = a.a[0];
+        info = 8;
+    }
     return st::SUCCESS;
 }
 
@@ -107,7 +128,9 @@ void answer_ksec_vm(const ke::Message& q, ke::Message& a) {
         case kAllocate: {
             if (!protection_of(process())) break;
             u64 base = 0, bytes = size;
-            a.status = AddressSpace::get().allocate(base, bytes, MEM_COMMIT, PAGE_READWRITE);
+            VmPlacement where{};
+            if (wp81::active()) where.zero_bits = 1;
+            a.status = AddressSpace::get().allocate(base, bytes, MEM_COMMIT, PAGE_READWRITE, where);
             if (!nt_success(a.status)) break;
             a.status = insert(base, static_cast<u32>(size), true);
             if (!nt_success(a.status)) free_own(base);
@@ -124,17 +147,30 @@ void answer_ksec_vm(const ke::Message& q, ke::Message& a) {
 
 // What ksec_ioctl() leaves to this file; nothing for other codes.
 std::optional<NTSTATUS> ksec_vm(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64& info) {
+    const bool w81 = wp81::active();
     const u64* v = gp<u64>(in);
+    const u32* v32 = gp<u32>(in);
     switch (code) {
         case kInsert:
         case kRemove:
             if (!protection_of(process()) && !is_lsass()) return std::nullopt;
-            if (!in || in_len != 0x10) return st::INVALID_PARAMETER;
+            if (!in) return st::INVALID_PARAMETER;
+            if (w81 && in_len == 0x08) {
+                if (code == kInsert) return insert(v32[0], v32[1], false);
+                remove(v32[0]);
+                return st::SUCCESS;
+            }
+            if (in_len != 0x10) return st::INVALID_PARAMETER;
             if (code == kInsert) return insert(v[0], static_cast<u32>(v[1]), false);
             remove(v[0]);
             return st::SUCCESS;
         case kFreeOwn:
-            if (!in || in_len != 8 || !remove(v[0])) return st::INVALID_PARAMETER;
+            if (!in) return st::INVALID_PARAMETER;
+            if (w81 && in_len == 0x04) {
+                if (!remove(v32[0])) return st::INVALID_PARAMETER;
+                return free_own(v32[0]);
+            }
+            if (in_len != 8 || !remove(v[0])) return st::INVALID_PARAMETER;
             return free_own(v[0]);
         case kDuplicate:
         case kAllocate:
@@ -143,29 +179,39 @@ std::optional<NTSTATUS> ksec_vm(u32 code, u64 in, u32 in_len, u64 out, u32 out_l
         default: return std::nullopt;
     }
     if (!is_lsass()) return st::ACCESS_DENIED;
-    if (code == kDuplicate) return duplicate(v, in_len, out, out_len, info);
-    // {process, address, ...}
-    if (!in || in_len != (code == kCopy ? 0x20 : 0x10) || (code == kAllocate && !out)) return st::INVALID_PARAMETER;
-    if (code == kAllocate && out_len < 8) return st::BUFFER_TOO_SMALL;
-    if (!handles().get(v[0])) return st::INVALID_HANDLE;
-    auto p = remote_process(v[0]);
+    if (code == kDuplicate) return duplicate(in, in_len, out, out_len, info);
+    // {process, address, ...} (64-bit) or 32-bit equivalents under WP8.1
+    const bool is32 = w81 && in_len == (code == kCopy ? 0x14u : 0x08u);
+    if (!in || (!is32 && in_len != (code == kCopy ? 0x20u : 0x10u)) || (code == kAllocate && !out)) return st::INVALID_PARAMETER;
+    if (code == kAllocate && out_len < (is32 ? 4u : 8u)) return st::BUFFER_TOO_SMALL;
+    const u64 proc_h = is32 ? expand_ksec_handle(v32[0]) : v[0];
+    if (!handles().get(proc_h)) return st::INVALID_HANDLE;
+    auto p = remote_process(proc_h);
     if (!p || !p->cell) return st::INVALID_PARAMETER;  // lsass itself, or no process with memory
     ke::Message q, a;
     q.op = RpcOp::KsecVm;
     q.a[0] = code;
-    q.a[1] = v[1];
-    if (code == kAllocate) q.a[2] = static_cast<u32>(v[1]);
-    if (code == kCopy) q.a[2] = static_cast<u32>(v[3]);
+    q.a[1] = is32 ? static_cast<u64>(v32[1]) : v[1];
+    if (code == kAllocate) q.a[2] = is32 ? v32[1] : static_cast<u32>(v[1]);
+    if (code == kCopy) q.a[2] = is32 ? v32[3] : static_cast<u32>(v[3]);
     if (!ke::call(p->host_pid, q, a)) return st::PROCESS_IS_TERMINATING;
     if (!nt_success(a.status)) return a.status;
     if (code == kAllocate) {
-        *gp<u64>(out) = a.a[0];
-        info = 8;
+        if (is32) {
+            *gp<u32>(out) = static_cast<u32>(a.a[0]);
+            info = 4;
+        } else {
+            *gp<u64>(out) = a.a[0];
+            info = 8;
+        }
     }
     if (code == kCopy) {  // {process, address there, address here, size, to there}
-        const u32 size = static_cast<u32>(v[3]);
-        iovec here{gp<void>(v[2]), size}, there{reinterpret_cast<void*>(v[1]), size};
-        const ssize_t n = v[3] >> 32 ? process_vm_writev(p->host_pid, &here, 1, &there, 1, 0) : process_vm_readv(p->host_pid, &here, 1, &there, 1, 0);
+        const u32 size = is32 ? v32[3] : static_cast<u32>(v[3]);
+        const u64 there_addr = is32 ? static_cast<u64>(v32[1]) : v[1];
+        const u64 here_addr = is32 ? static_cast<u64>(v32[2]) : v[2];
+        const bool to_there = is32 ? (v32[4] != 0) : ((v[3] >> 32) != 0);
+        iovec here{gp<void>(here_addr), size}, there{reinterpret_cast<void*>(there_addr), size};
+        const ssize_t n = to_there ? process_vm_writev(p->host_pid, &here, 1, &there, 1, 0) : process_vm_readv(p->host_pid, &here, 1, &there, 1, 0);
         if (n != static_cast<ssize_t>(size)) {
             PN_INFO("[ksec] %zd of %u bytes copied: %s", n, size, n < 0 ? strerror(errno) : "");
             return st::PARTIAL_COPY;

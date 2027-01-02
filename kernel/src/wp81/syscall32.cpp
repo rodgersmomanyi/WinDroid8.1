@@ -3306,8 +3306,21 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
                         spos += static_cast<size_t>(std::snprintf(swords + spos, sizeof(swords) - spos, "%s%08x",
                                                                   i ? " " : "", send_snap[i]));
                     }
-                    std::fprintf(stderr, "<%d> [wp81-rpc-rep] port=0x%x dlen=%u type=0x%x id=%u words=%s send=%s\n",
-                                 static_cast<int>(getpid()), static_cast<u32>(port), dlen, type, mid, words, swords);
+                    if (dlen > 48u) {
+                        const u32 total_words = dlen / 4u;
+                        const u32 tail_start = total_words > 12u ? total_words - 12u : 0u;
+                        char twords[160]{};
+                        size_t tpos = 0;
+                        for (u32 i = tail_start; i < total_words && is_valid_mem32(recv32 + 0x18 + i * 4, 4) && tpos + 10 < sizeof(twords); ++i) {
+                            tpos += static_cast<size_t>(std::snprintf(twords + tpos, sizeof(twords) - tpos, "%s%08x",
+                                                                      i > tail_start ? " " : "", read_u32(recv32 + 0x18 + i * 4)));
+                        }
+                        std::fprintf(stderr, "<%d> [wp81-rpc-rep] port=0x%x dlen=%u type=0x%x id=%u words=%s tail=%s send=%s\n",
+                                     static_cast<int>(getpid()), static_cast<u32>(port), dlen, type, mid, words, twords, swords);
+                    } else {
+                        std::fprintf(stderr, "<%d> [wp81-rpc-rep] port=0x%x dlen=%u type=0x%x id=%u words=%s send=%s\n",
+                                     static_cast<int>(getpid()), static_cast<u32>(port), dlen, type, mid, words, swords);
+                    }
                 } else {
                     std::fprintf(stderr, "<%d> [wp81-rpc-rep] port=0x%x dlen=%u type=0x%x id=%u words=%s\n",
                                  static_cast<int>(getpid()), static_cast<u32>(port), dlen, type, mid, words);

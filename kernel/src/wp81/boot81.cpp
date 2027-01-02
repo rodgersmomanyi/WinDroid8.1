@@ -1780,6 +1780,78 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
             const u8 zero[4] = {0, 0, 0, 0};
             reg_set_value(*ap_params, u"FailureCount", reg::REG_DWORD, zero, sizeof(zero));
         }
+
+        // WP8.1 first-boot SECURITY DB init only populates Administrators (S-1-5-32-544).
+        // AccountProvSvc creates DefApps in Users (S-1-5-32-545) and calls LogonUserExExW with
+        // LOGON32_LOGON_INTERACTIVE, so ensure Users has POLICY_MODE_INTERACTIVE (ActSysAc |= 1).
+        std::shared_ptr<RegNode> accts;
+        if (nt_success(reg_open(u"\\REGISTRY\\MACHINE\\SECURITY\\Policy\\Accounts", false, accts))) {
+            reg_load(*accts);
+            std::string kids_str;
+            for (const auto& k : accts->kids) {
+                if (k->deleted) continue;
+                if (!kids_str.empty()) kids_str += ", ";
+                kids_str += narrow(k->name);
+            }
+            PN_INFO("[wp81-boot] SECURITY\\Policy\\Accounts kids: %s", kids_str.c_str());
+
+            std::shared_ptr<RegNode> admins, admins_sd, admins_sid;
+            if (nt_success(reg_open(u"\\REGISTRY\\MACHINE\\SECURITY\\Policy\\Accounts\\S-1-5-32-544", false, admins))) {
+                reg_load(*admins);
+                std::string akids;
+                for (const auto& k : admins->kids) {
+                    if (k->deleted) continue;
+                    if (!akids.empty()) akids += ", ";
+                    akids += narrow(k->name);
+                }
+                u32 adm_act = 0;
+                size_t adm_act_sz = 0;
+                std::shared_ptr<RegNode> adm_act_node;
+                if (nt_success(reg_open(u"\\REGISTRY\\MACHINE\\SECURITY\\Policy\\Accounts\\S-1-5-32-544\\ActSysAc", false, adm_act_node))) {
+                    if (const RegValue* av = reg_value(*adm_act_node, u"")) {
+                        adm_act_sz = av->data.size();
+                        if (adm_act_sz >= 4) std::memcpy(&adm_act, av->data.data(), 4);
+                    }
+                }
+                PN_INFO("[wp81-boot] S-1-5-32-544 kids: %s (ActSysAc sz=%zu val=0x%08x)",
+                        akids.c_str(), adm_act_sz, adm_act);
+                reg_open(u"\\REGISTRY\\MACHINE\\SECURITY\\Policy\\Accounts\\S-1-5-32-544\\SecDesc", false, admins_sd);
+                reg_open(u"\\REGISTRY\\MACHINE\\SECURITY\\Policy\\Accounts\\S-1-5-32-544\\Sid", false, admins_sid);
+            }
+
+            std::shared_ptr<RegNode> users_node, act_node;
+            bool made = false;
+            if (nt_success(reg_create(u"\\REGISTRY\\MACHINE\\SECURITY\\Policy\\Accounts\\S-1-5-32-545", 0, u"", users_node, made)) &&
+                nt_success(reg_create(u"\\REGISTRY\\MACHINE\\SECURITY\\Policy\\Accounts\\S-1-5-32-545\\ActSysAc", 0, u"", act_node, made))) {
+                u32 mask = 0;
+                if (const RegValue* v = reg_value(*act_node, u""); v && v->data.size() >= 4) {
+                    std::memcpy(&mask, v->data.data(), 4);
+                }
+                if ((mask & 1u) == 0u) {
+                    mask |= 1u;  // POLICY_MODE_INTERACTIVE (SeInteractiveLogonRight)
+                    reg_set_value(*act_node, u"", reg::REG_NONE, reinterpret_cast<const u8*>(&mask), 4);
+                }
+                std::shared_ptr<RegNode> users_sd;
+                if (!nt_success(reg_open(u"\\REGISTRY\\MACHINE\\SECURITY\\Policy\\Accounts\\S-1-5-32-545\\SecDesc", false, users_sd)) ||
+                    !reg_value(*users_sd, u"")) {
+                    if (admins_sd) {
+                        if (const RegValue* sdv = reg_value(*admins_sd, u""); sdv && !sdv->data.empty()) {
+                            if (nt_success(reg_create(u"\\REGISTRY\\MACHINE\\SECURITY\\Policy\\Accounts\\S-1-5-32-545\\SecDesc", 0, u"", users_sd, made))) {
+                                reg_set_value(*users_sd, u"", sdv->type, sdv->data.data(), sdv->data.size());
+                            }
+                        }
+                    }
+                }
+                std::shared_ptr<RegNode> users_sid;
+                if (admins_sid && !nt_success(reg_open(u"\\REGISTRY\\MACHINE\\SECURITY\\Policy\\Accounts\\S-1-5-32-545\\Sid", false, users_sid))) {
+                    static constexpr u8 kUsersSid[16] = {1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 0x02, 0, 0};
+                    if (nt_success(reg_create(u"\\REGISTRY\\MACHINE\\SECURITY\\Policy\\Accounts\\S-1-5-32-545\\Sid", 0, u"", users_sid, made))) {
+                        reg_set_value(*users_sid, u"", reg::REG_NONE, kUsersSid, sizeof(kUsersSid));
+                    }
+                }
+                PN_INFO("[wp81-boot] ensured S-1-5-32-545 ActSysAc=0x%08x", mask);
+            }
+        }
     }
 
     push_line("WP8.1 SESSION BOOT", "LAUNCHING WININIT.EXE");
