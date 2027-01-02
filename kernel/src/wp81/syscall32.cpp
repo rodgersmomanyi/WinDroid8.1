@@ -929,6 +929,86 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             // psmsrv.dll explicitly checks status == 0xC00001A9 to return IsVhdBoot() == FALSE.
             return static_cast<NTSTATUS>(0xC00001A9u);
         }
+        if (cls == 0x15) {  // SystemFileCacheInformation32 (9 x u32 = 36 bytes)
+            constexpr u32 kCacheInfoSz = 36u;
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, kCacheInfoSz);
+            if (len < kCacheInfoSz || !is_writable_mem32(buf, kCacheInfoSz)) return st::INFO_LENGTH_MISMATCH;
+            std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), 0, kCacheInfoSz);
+            write_u32(buf + 0x00, 64u * 1024u * 1024u);   // CurrentSize
+            write_u32(buf + 0x04, 64u * 1024u * 1024u);   // PeakSize
+            write_u32(buf + 0x0C, 4u * 1024u * 1024u);    // MinimumWorkingSet
+            write_u32(buf + 0x10, 256u * 1024u * 1024u);  // MaximumWorkingSet
+            return st::SUCCESS;
+        }
+        if (cls == 0x05 || cls == 0x39) {  // SystemProcessInformation / Extended (32-bit ARMNT)
+            struct ProcEntry32 {
+                std::u16string name;
+                u32 pid = 0;
+                u32 parent = 0;
+                u32 tid = 0;
+                u32 session = 0;
+            };
+            std::vector<ProcEntry32> all;
+            all.push_back({u"", 0u, 0u, 0u, 0u});
+            all.push_back({u"System", 4u, 0u, 8u, 0u});
+            {
+                ke::Guard g;
+                for (ke::Cell* c : ke::processes()) {
+                    if (!c || c->ended) continue;
+                    std::u16string path(c->nt_path.begin(), c->nt_path.end());
+                    const size_t slash = path.rfind(u'\\');
+                    std::u16string base = (slash != std::u16string::npos) ? path.substr(slash + 1) : path;
+                    const u32 pid = static_cast<u32>(c->pid);
+                    const u32 parent = static_cast<u32>(c->parent);
+                    const u32 tid = c->main_tid ? static_cast<u32>(c->main_tid) : (pid + 4u);
+                    all.push_back({std::move(base), pid, parent, tid, 1u});
+                }
+            }
+            const u32 hdr_sz = 0xB8u;
+            const u32 per_thread = (cls == 0x39) ? 0x60u : 0x40u;
+            auto size_of = [&](const ProcEntry32& e) -> u32 {
+                const u32 str_bytes = e.name.empty() ? 0u : static_cast<u32>((e.name.size() + 1u) * 2u);
+                return (hdr_sz + per_thread + str_bytes + 7u) & ~7u;
+            };
+            u32 need = 0;
+            for (const auto& e : all) need += size_of(e);
+            if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, need);
+            if (len < need || !is_writable_mem32(buf, need)) return st::INFO_LENGTH_MISMATCH;
+            std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), 0, need);
+            u32 p = buf;
+            for (size_t i = 0; i < all.size(); ++i) {
+                const auto& e = all[i];
+                const u32 sz = size_of(e);
+                write_u32(p + 0x00, (i + 1 < all.size()) ? sz : 0u);  // NextEntryOffset
+                write_u32(p + 0x04, 1u);                              // NumberOfThreads
+                write_u32(p + 0x14, 1u);                              // NumberOfThreadsHighWatermark
+                if (!e.name.empty()) {
+                    const u32 text = p + hdr_sz + per_thread;
+                    const u32 bytes = static_cast<u32>((e.name.size() + 1u) * 2u);
+                    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(text)), e.name.c_str(), bytes);
+                    const u16 ulen = static_cast<u16>(e.name.size() * 2u);
+                    const u16 umax = static_cast<u16>(ulen + 2u);
+                    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(p + 0x38)), &ulen, 2);
+                    std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(p + 0x3A)), &umax, 2);
+                    write_u32(p + 0x3C, text);
+                }
+                const u32 prio = e.pid ? 8u : 0u;
+                write_u32(p + 0x40, prio);      // BasePriority
+                write_u32(p + 0x44, e.pid);     // UniqueProcessId
+                write_u32(p + 0x48, e.parent);  // InheritedFromUniqueProcessId
+                write_u32(p + 0x4C, 64u);       // HandleCount
+                write_u32(p + 0x50, e.session); // SessionId
+                const u32 t = p + hdr_sz;
+                write_u32(t + 0x20, e.pid);     // ClientId.UniqueProcess
+                write_u32(t + 0x24, e.tid);     // ClientId.UniqueThread
+                write_u32(t + 0x28, prio);      // Priority
+                write_u32(t + 0x2C, prio);      // BasePriority
+                write_u32(t + 0x34, 5u);        // ThreadState = Waiting
+                write_u32(t + 0x38, 6u);        // WaitReason = UserRequest
+                p += sz;
+            }
+            return st::SUCCESS;
+        }
         if (t_self && (cls == 0x02 || cls == 0x03 || cls == 0x07 || cls == 0x08 || cls == 0x09 ||
                        cls == 0x1C || cls == 0x24 || cls == 0x2C || cls == 0x53 || cls == 0x5A ||
                        cls == 0x66 || cls == 0x69 || cls == 0xB6)) {
