@@ -69,6 +69,7 @@ void dump_sys_ring() {
 
 std::atomic<bool> g_active{false};
 std::atomic<u64> g_total_syscalls{0};
+std::atomic<u32> g_post_loadkey_trace{0};
 std::atomic<u32> g_last_guest_pc{0};
 std::atomic<u32> g_last_ssn{0xFFFFFFFFu};
 std::atomic<StatusHook> g_status_hook{nullptr};
@@ -3158,8 +3159,10 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         if (!h64 || !len64) return st::NO_MEMORY;
         if (len_ptr32 && is_valid_mem32(len_ptr32, 4)) *len64 = read_u32(len_ptr32);
         const bool is_ex = std::strcmp(name, "NtAlpcConnectPortEx") == 0;
-        if (g_verbose >= 1 && st.syscalls <= 2500) {
-            std::u16string pname;
+        const bool log_conn = g_verbose >= 1 &&
+                              (st.syscalls <= 2500 || g_post_loadkey_trace.load(std::memory_order_relaxed) > 0);
+        std::u16string pname;
+        if (log_conn) {
             if (is_ex) {
                 const u32 oa32 = arg32(r, sp, 1);
                 if (oa32 && is_valid_mem32(oa32, sizeof(ObjectAttributes32))) {
@@ -3168,8 +3171,6 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             } else {
                 pname = read_ustr32_str(arg32(r, sp, 1));
             }
-            std::fprintf(stderr, "[wp81] %s name=\"%s\"\n", name, narrow(pname).c_str());
-            std::fflush(stderr);
         }
         const u32 flags = arg32(r, sp, 4) | kAlpcFrom32;
         NTSTATUS s = call_nt64(name, {
@@ -3187,6 +3188,10 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         });
         if (len_ptr32 && is_writable_mem32(len_ptr32, 4)) write_u32(len_ptr32, static_cast<u32>(*len64));
         if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
+        if (log_conn) {
+            PN_INFO("[wp81-alpc-conn] %s name=\"%s\" -> 0x%08x (h=0x%x)",
+                    name, narrow(pname).c_str(), s, static_cast<u32>(*h64));
+        }
         return s;
     }
     if (std::strcmp(name, "NtAlpcAcceptConnectPort") == 0) {
@@ -3245,7 +3250,8 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         if (len_ptr32 && is_writable_mem32(len_ptr32, 4)) write_u32(len_ptr32, static_cast<u32>(*len64));
         if (g_verbose >= 1 && nt_success(s) && recv32 && (arg32(r, sp, 1) & 0x20000u) && is_valid_mem32(recv32, 0x18)) {
             static std::atomic<u32> s_rpc_rep_logs{0};
-            if (s_rpc_rep_logs.fetch_add(1, std::memory_order_relaxed) < 40) {
+            const bool post_load = g_post_loadkey_trace.load(std::memory_order_relaxed) > 0;
+            if (post_load || s_rpc_rep_logs.fetch_add(1, std::memory_order_relaxed) < 40) {
                 u16 dlen = 0, type = 0;
                 std::memcpy(&dlen, reinterpret_cast<const void*>(static_cast<uintptr_t>(recv32 + 0)), 2);
                 std::memcpy(&type, reinterpret_cast<const void*>(static_cast<uintptr_t>(recv32 + 4)), 2);
@@ -3257,8 +3263,22 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
                     pos += static_cast<size_t>(std::snprintf(words + pos, sizeof(words) - pos, "%s%08x",
                                                              i ? " " : "", read_u32(recv32 + 0x18 + i * 4)));
                 }
-                std::fprintf(stderr, "<%d> [wp81-rpc-rep] port=0x%x dlen=%u type=0x%x id=%u words=%s\n",
-                             static_cast<int>(getpid()), static_cast<u32>(port), dlen, type, mid, words);
+                if (post_load && send32 && is_valid_mem32(send32, 0x18)) {
+                    u16 sdlen = 0;
+                    std::memcpy(&sdlen, reinterpret_cast<const void*>(static_cast<uintptr_t>(send32 + 0)), 2);
+                    const u32 snwords = std::min<u32>(8, sdlen / 4);
+                    char swords[128]{};
+                    size_t spos = 0;
+                    for (u32 i = 0; i < snwords && is_valid_mem32(send32 + 0x18 + i * 4, 4) && spos + 10 < sizeof(swords); ++i) {
+                        spos += static_cast<size_t>(std::snprintf(swords + spos, sizeof(swords) - spos, "%s%08x",
+                                                                  i ? " " : "", read_u32(send32 + 0x18 + i * 4)));
+                    }
+                    std::fprintf(stderr, "<%d> [wp81-rpc-rep] port=0x%x dlen=%u type=0x%x id=%u words=%s send=%s\n",
+                                 static_cast<int>(getpid()), static_cast<u32>(port), dlen, type, mid, words, swords);
+                } else {
+                    std::fprintf(stderr, "<%d> [wp81-rpc-rep] port=0x%x dlen=%u type=0x%x id=%u words=%s\n",
+                                 static_cast<int>(getpid()), static_cast<u32>(port), dlen, type, mid, words);
+                }
                 std::fflush(stderr);
             }
         }
@@ -3539,10 +3559,14 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         return call_nt64(name, {expand_handle(arg32(r, sp, 0)), widen_ustr(arg32(r, sp, 1))});
     }
     if (std::strcmp(name, "NtLoadKey") == 0) {
-        return call_nt64(name, {widen_oa(arg32(r, sp, 0)), widen_oa(arg32(r, sp, 1))});
+        NTSTATUS s = call_nt64(name, {widen_oa(arg32(r, sp, 0)), widen_oa(arg32(r, sp, 1))});
+        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(250u, std::memory_order_relaxed);
+        return s;
     }
     if (std::strcmp(name, "NtLoadKey2") == 0) {
-        return call_nt64(name, {widen_oa(arg32(r, sp, 0)), widen_oa(arg32(r, sp, 1)), arg32(r, sp, 2)});
+        NTSTATUS s = call_nt64(name, {widen_oa(arg32(r, sp, 0)), widen_oa(arg32(r, sp, 1)), arg32(r, sp, 2)});
+        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(250u, std::memory_order_relaxed);
+        return s;
     }
     if (std::strcmp(name, "NtLoadKeyEx") == 0) {
         const u32 h_ptr = arg32(r, sp, 6);
@@ -3557,6 +3581,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         if (nt_success(s) && h_ptr && h64 && is_writable_mem32(h_ptr, 4)) {
             write_u32(h_ptr, static_cast<u32>(*h64));
         }
+        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(250u, std::memory_order_relaxed);
         return s;
     }
     if (std::strcmp(name, "NtUnloadKey") == 0) {
@@ -4003,22 +4028,36 @@ u32 dispatch_syscall32(u32 ssn, u32* r, u32 sp, Arm32State& st) {
         NTSTATUS s = handle_known_wp81(slot.name, r, sp, st, handled);
         if (handled) {
             record_sys_ring(st.syscalls, ssn, name, st.lr_at_syscall, r0_in, r1_in, r2_in, r3_in, s);
+            const bool benign_remote_proto =
+                s == st::INVALID_PARAMETER &&
+                std::strcmp(name, "NtQueryInformationFile") == 0 &&
+                (is_valid_mem32(sp, 4) ? read_u32(sp) : 0u) == 55u;
             const bool interesting_err =
-                s == st::INVALID_INFO_CLASS || s == st::NOT_IMPLEMENTED ||
-                s == st::ACCESS_DENIED || s == st::PRIVILEGE_NOT_HELD ||
-                s == st::BAD_IMPERSONATION_LEVEL || s == st::BAD_TOKEN_TYPE ||
-                s == st::INVALID_PARAMETER ||
-                (!nt_success(s) && s != st::BUFFER_TOO_SMALL && s != st::OBJECT_NAME_NOT_FOUND && s != st::NO_TOKEN &&
-                 (std::strcmp(name, "NtFilterToken") == 0 ||
-                  std::strcmp(name, "NtDuplicateToken") == 0 ||
-                  std::strcmp(name, "NtSetInformationToken") == 0 ||
-                  std::strcmp(name, "NtLoadKey") == 0 ||
-                  std::strcmp(name, "NtLoadKey2") == 0 ||
-                  std::strcmp(name, "NtLoadKeyEx") == 0));
+                !benign_remote_proto &&
+                (s == st::INVALID_INFO_CLASS || s == st::NOT_IMPLEMENTED ||
+                 s == st::ACCESS_DENIED || s == st::PRIVILEGE_NOT_HELD ||
+                 s == st::BAD_IMPERSONATION_LEVEL || s == st::BAD_TOKEN_TYPE ||
+                 s == st::INVALID_PARAMETER ||
+                 (!nt_success(s) && s != st::BUFFER_TOO_SMALL && s != st::OBJECT_NAME_NOT_FOUND && s != st::NO_TOKEN &&
+                  (std::strcmp(name, "NtFilterToken") == 0 ||
+                   std::strcmp(name, "NtDuplicateToken") == 0 ||
+                   std::strcmp(name, "NtSetInformationToken") == 0 ||
+                   std::strcmp(name, "NtLoadKey") == 0 ||
+                   std::strcmp(name, "NtLoadKey2") == 0 ||
+                   std::strcmp(name, "NtLoadKeyEx") == 0)));
             if (interesting_err) {
                 static std::atomic<u32> s_err_logs{0};
-                if (s_err_logs.fetch_add(1, std::memory_order_relaxed) < 64u) {
+                if (s_err_logs.fetch_add(1, std::memory_order_relaxed) < 128u) {
                     PN_INFO("[wp81-err #%llu] ssn=0x%04x %s lr=0x%08x (r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x",
+                            static_cast<unsigned long long>(st.syscalls), ssn, name, st.lr_at_syscall,
+                            r0_in, r1_in, r2_in, r3_in, s);
+                }
+            }
+            if (g_verbose >= 1 && g_post_loadkey_trace.load(std::memory_order_relaxed) > 0) {
+                u32 rem = g_post_loadkey_trace.load(std::memory_order_relaxed);
+                while (rem > 0 && !g_post_loadkey_trace.compare_exchange_weak(rem, rem - 1, std::memory_order_relaxed)) {}
+                if (rem > 0) {
+                    PN_INFO("[wp81-postload #%llu] ssn=0x%04x %s lr=0x%08x (r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x",
                             static_cast<unsigned long long>(st.syscalls), ssn, name, st.lr_at_syscall,
                             r0_in, r1_in, r2_in, r3_in, s);
                 }

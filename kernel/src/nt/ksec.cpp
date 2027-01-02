@@ -22,7 +22,7 @@
 namespace pn {
 
 constexpr u32 kConfigMagic = 0x1A2B3C4D;
-constexpr u32 kRegisterChange = 0x10500, kResolveProviders = 0x20000, kEnumFunctions = 0x10202, kEnumProviders = 0x10302, kProviderRegistration = 2;
+constexpr u32 kRegisterChange = 0x10500, kUnregisterChange = 0x10501, kResolveProviders = 0x20000, kEnumFunctions = 0x10202, kEnumProviders = 0x10302, kProviderRegistration = 2;
 constexpr u32 kIoctlRandom = 0x390004, kIoctlRandomRekey = 0x390008, kIoctlConfig = 0x390400, kIoctlConfig32 = 0x390402;
 constexpr u64 kNull = ~0ull;
 constexpr u32 kNull32 = 0xFFFFFFFFu;
@@ -435,7 +435,7 @@ NTSTATUS ksec_ioctl(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64& inf
     if (code == kIoctlConfig && in_len >= 8 && *gp<u32>(in) == kConfigMagic) {
         u32 function = *gp<u32>(in + 4);
         // The event given here would be set when the configuration changes, which it never does.
-        if (function == kRegisterChange) return st::SUCCESS;
+        if (function == kRegisterChange || function == kUnregisterChange) return st::SUCCESS;
         if (function == kResolveProviders) return resolve_providers(in, in_len, out, out_len, info);
         if (function == kProviderRegistration) return provider_registration(in, in_len, out, out_len, info);
         if (function == kEnumFunctions) return enum_names(in, in_len, out, out_len, info, false);
@@ -446,7 +446,7 @@ NTSTATUS ksec_ioctl(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u64& inf
     }
     if (code == kIoctlConfig32 && in_len >= 8 && *gp<u32>(in) == kConfigMagic) {
         u32 function = *gp<u32>(in + 4);
-        if (function == kRegisterChange) return st::SUCCESS;
+        if (function == kRegisterChange || function == kUnregisterChange) return st::SUCCESS;
         if (function == kResolveProviders) return resolve_providers32(in, in_len, out, out_len, info);
         if (function == kProviderRegistration) return provider_registration32(in, in_len, out, out_len, info);
         if (function == kEnumFunctions) return enum_names32(in, in_len, out, out_len, info, false);
