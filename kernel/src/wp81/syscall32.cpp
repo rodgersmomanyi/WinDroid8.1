@@ -46,21 +46,21 @@ struct SysTraceEntry {
     u32 r0 = 0, r1 = 0, r2 = 0, r3 = 0;
     u32 ret = 0;
 };
-thread_local SysTraceEntry g_sys_ring[128]{};
+thread_local SysTraceEntry g_sys_ring[512]{};
 thread_local u32 g_sys_ring_pos = 0;
 thread_local u32 g_sys_ring_count = 0;
 
 void record_sys_ring(u64 seq, u32 ssn, const char* name, u32 lr, u32 r0, u32 r1, u32 r2, u32 r3, u32 ret) {
-    g_sys_ring[g_sys_ring_pos & 127u] = {seq, ssn, name, lr, r0, r1, r2, r3, ret};
+    g_sys_ring[g_sys_ring_pos & 511u] = {seq, ssn, name, lr, r0, r1, r2, r3, ret};
     ++g_sys_ring_pos;
-    if (g_sys_ring_count < 128u) ++g_sys_ring_count;
+    if (g_sys_ring_count < 512u) ++g_sys_ring_count;
 }
 
-void dump_sys_ring() {
-    const u32 n = g_sys_ring_count;
+void dump_sys_ring(u32 max_entries = 128u) {
+    const u32 n = std::min<u32>(g_sys_ring_count, max_entries);
     const u32 start = g_sys_ring_pos - n;
     for (u32 i = 0; i < n; ++i) {
-        const auto& e = g_sys_ring[(start + i) & 127u];
+        const auto& e = g_sys_ring[(start + i) & 511u];
         PN_INFO("[wp81-tail #%llu] ssn=0x%04x %s lr=0x%08x (r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x",
                 static_cast<unsigned long long>(e.seq), e.ssn, e.name ? e.name : "unknown",
                 e.lr, e.r0, e.r1, e.r2, e.r3, e.ret);
@@ -1557,6 +1557,20 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         });
     }
     if (std::strcmp(name, "NtQueryAttributesFile") == 0 || std::strcmp(name, "NtQueryFullAttributesFile") == 0) {
+        if (g_verbose >= 1 && std::strcmp(name, "NtQueryAttributesFile") == 0 &&
+            upcase(process().image_path).ends_with(u"\\SERVICES.EXE")) {
+            const std::string p = oa32_path_narrow(arg32(r, sp, 0));
+            std::string low;
+            low.reserve(p.size());
+            for (char ch : p) low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+            if (low.size() >= 11 && low.compare(low.size() - 11, 11, "userenv.dll") == 0) {
+                static std::atomic<u32> s_userenv_dumps{0};
+                if (s_userenv_dumps.fetch_add(1, std::memory_order_relaxed) < 1u) {
+                    PN_INFO("[wp81-userenv-dump] dumping last %u syscalls before %s", g_sys_ring_count, p.c_str());
+                    dump_sys_ring(512u);
+                }
+            }
+        }
         return call_nt64(name, {
             widen_oa(arg32(r, sp, 0)),
             arg32(r, sp, 1),
@@ -3606,12 +3620,12 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     }
     if (std::strcmp(name, "NtLoadKey") == 0) {
         NTSTATUS s = call_nt64(name, {widen_oa(arg32(r, sp, 0)), widen_oa(arg32(r, sp, 1))});
-        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(1200u, std::memory_order_relaxed);
+        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(400u, std::memory_order_relaxed);
         return s;
     }
     if (std::strcmp(name, "NtLoadKey2") == 0) {
         NTSTATUS s = call_nt64(name, {widen_oa(arg32(r, sp, 0)), widen_oa(arg32(r, sp, 1)), arg32(r, sp, 2)});
-        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(1200u, std::memory_order_relaxed);
+        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(400u, std::memory_order_relaxed);
         return s;
     }
     if (std::strcmp(name, "NtLoadKeyEx") == 0) {
@@ -3627,7 +3641,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         if (nt_success(s) && h_ptr && h64 && is_writable_mem32(h_ptr, 4)) {
             write_u32(h_ptr, static_cast<u32>(*h64));
         }
-        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(1200u, std::memory_order_relaxed);
+        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(400u, std::memory_order_relaxed);
         return s;
     }
     if (std::strcmp(name, "NtUnloadKey") == 0) {
