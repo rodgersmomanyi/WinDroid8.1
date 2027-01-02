@@ -575,9 +575,6 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         write_u32(len_ptr, 0);
         return st::SUCCESS;
     }
-    if (std::strcmp(name, "NtQueryBootOptions") == 0) {
-        return call_nt64(name, {arg32(r, sp, 0), arg32(r, sp, 1)});
-    }
     if (std::strcmp(name, "NtTraceControl") == 0) {
         const u32 ret_len = arg32(r, sp, 5);
         if (ret_len && is_writable_mem32(ret_len, 4)) write_u32(ret_len, 0);
@@ -3699,6 +3696,9 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             arg32(r, sp, 1),
             narrow_iosb(arg32(r, sp, 2)),
         });
+    }
+    if (std::strcmp(name, "NtQueryBootOptions") == 0) {
+        return call_nt64(name, {arg32(r, sp, 0), arg32(r, sp, 1)});
     }
     if (std::strcmp(name, "NtQueryVolumeInformationFile") == 0) {
         return call_nt64(name, {
