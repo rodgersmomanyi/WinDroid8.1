@@ -236,6 +236,8 @@ void notify_boot_status(const char* headline, const char* line);
 // Executes Thumb-2/ARM32 code starting at st.r[15] until termination or unrecoverable fault.
 // Returns 0 on clean termination, non-zero on fault.
 int run_arm32_loop(Arm32State& st, u64 max_syscalls = 0);
+// Re-entrantly invokes a 32-bit ARMNT callback on the current guest thread's JIT engine.
+u32 call_arm32_callback(Arm32State& st, u32 fn_addr, u32 a0, u32 a1, u32 a2, u32 a3);
 void request_stop();
 void clear_stop();
 bool stop_requested();

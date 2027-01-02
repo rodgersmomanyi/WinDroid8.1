@@ -9,6 +9,7 @@
 #include <ucontext.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstring>
@@ -50,7 +51,46 @@ constexpr u32 kHandleEntry32Size = 12u;
 constexpr u32 kHandleTableBytes = kUserMaxHandles * kHandleEntry32Size;
 constexpr u32 kDispInfoSize = 0x1000u;
 constexpr u32 kMonitorOffset = 0x100u;
+constexpr u32 kMonitorRectOffset = 0x200u;
 constexpr u32 kUserConnectSize = 0x120u;
+
+i32 sys_metric32(int i) {
+    const i32 w = kScreenW, h = kScreenH;
+    switch (i) {
+        case 0: case 16: case 78: return w;
+        case 1: case 79: return h;
+        case 17: return h - 23;
+        case 2: case 3: case 9: case 10: case 20: case 21: return 17;
+        case 4: case 51: return 23;
+        case 5: case 6: case 83: case 84: return 1;
+        case 7: case 8: return 3;
+        case 11: case 12: case 13: case 14: return 32;
+        case 15: return 20;
+        case 19: case 75: case 80: case 81: return 1;
+        case 28: case 34: return 136;
+        case 29: case 35: return 39;
+        case 30: return 36;
+        case 31: return 22;
+        case 32: case 33: return 4;
+        case 36: case 37: case 68: case 69: return 4;
+        case 38: case 39: return 75;
+        case 43: return 3;
+        case 45: case 46: return 2;
+        case 47: case 57: return 160;
+        case 48: case 58: return 28;
+        case 49: case 50: return 16;
+        case 52: case 53: case 54: case 55: return 22;
+        case 56: return 8;
+        case 59: return w + 26;
+        case 60: return h + 26;
+        case 61: return w + 16;
+        case 62: return h + 16;
+        case 63: return 3;
+        case 71: case 72: return 15;
+        case 92: return 4;
+        default: return 0;
+    }
+}
 
 struct Win32k32State {
     std::mutex mu;
@@ -262,6 +302,13 @@ bool ensure_user_shared_locked(Win32k32State& s, Arm32State& st) {
     // Minimal SERVERINFO32 header.
     write_u32(s.psi32 + 0x00u, 0u);               // dwSRVIFlags
     write_u32(s.psi32 + 0x04u, kUserMaxHandles);  // cHandleEntries
+    // Populate MinUser's 3 aiSysMet tables (97 i32s each starting at psi+0x5D0).
+    for (int table = 0; table < 3; ++table) {
+        for (int i = 0; i < 96; ++i) {
+            write_i32(s.psi32 + 0x5D0u + 4u * (97u * static_cast<u32>(table) + static_cast<u32>(i)),
+                      sys_metric32(i));
+        }
+    }
 
     // Populate primary MONITOR32 inside DISPLAYINFO32 (1080x1920 Lumia 930 panel).
     // Offsets verified from Lumia 930 minuser.dll!GetMonitorInfoW (0x10017bd4..0x10017d36).
@@ -275,6 +322,13 @@ bool ensure_user_shared_locked(Win32k32State& s, Arm32State& st) {
     }
     write_u16(mon + 0x70u, 96u);  // dpiX
     write_u16(mon + 0x72u, 96u);  // dpiY
+
+    // Primary monitor RECT for EnumDisplayMonitors callback (outside callback stack).
+    const u32 mon_rect = s.disp_info32 + kMonitorRectOffset;
+    write_i32(mon_rect + 0u, 0);
+    write_i32(mon_rect + 4u, 0);
+    write_i32(mon_rect + 8u, kScreenW);
+    write_i32(mon_rect + 12u, kScreenH);
 
     // Register HMONITOR = 0x00010001 in aheList[1] (TYPE_MONITOR = 12, wUniq = 1).
     const u32 he = s.ahe_list32 + kHandleEntry32Size;
@@ -302,6 +356,11 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
     Win32k32State& s = state();
 
     switch (ssn) {
+        case 0x1000u: {  // NtUserGetThreadState(routine)
+            handled = true;
+            if (r[0] == 14u) return t_self ? static_cast<u32>(t_self->tid) : 4u;
+            return 0u;
+        }
         case 0x1005u: {  // NtGdiDeleteObjectApp(HGDIOBJ) -> BOOL
             handled = true;
             std::lock_guard<std::mutex> lk(s.mu);
@@ -331,6 +390,31 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
                     return 0u;
             }
         }
+        case 0x100bu: {  // NtUserEnumDisplayMonitors(hdc, lprcClip, lpfnEnum, dwData) -> BOOL
+            handled = true;
+            if (!r[2]) return 0u;
+            if (r[1] && is_readable32(r[1], 16u)) {
+                i32 rc[4]{};
+                std::memcpy(rc, reinterpret_cast<const void*>(static_cast<uintptr_t>(r[1])), sizeof(rc));
+                if (std::max(rc[0], 0) >= std::min(rc[2], kScreenW) ||
+                    std::max(rc[1], 0) >= std::min(rc[3], kScreenH)) {
+                    return 1u;
+                }
+            }
+            u32 rect_addr = 0u;
+            {
+                std::lock_guard<std::mutex> lk(s.mu);
+                if (!ensure_user_shared_locked(s, st)) return 0u;
+                rect_addr = s.disp_info32 + kMonitorRectOffset;
+            }
+            const u32 cb_ret = call_arm32_callback(st, r[2], 0x00010001u, r[0], rect_addr, r[3]);
+            static std::atomic<u32> s_enum_mon_logs{0};
+            if (s_enum_mon_logs.fetch_add(1, std::memory_order_relaxed) < 5u) {
+                PN_INFO("[wp81-w32k] NtUserEnumDisplayMonitors(cb=0x%08x data=0x%08x) -> cb_ret=%u",
+                        r[2], r[3], cb_ret);
+            }
+            return 1u;
+        }
         case 0x1011u: {  // NtGdiOpenDCW (returns HDC)
             handled = true;
             std::lock_guard<std::mutex> lk(s.mu);
@@ -341,14 +425,35 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
         case 0x1012u: {  // NtUserEnumDisplayDevices(pustrDev, iDevNum, lpDisplayDevice, dwFlags) -> NTSTATUS
             handled = true;
             if (r[1] != 0u) return 0xC0000001u;  // STATUS_UNSUCCESSFUL: end of device enumeration
+            bool monitor = false;
+            if (r[0] && is_readable32(r[0], sizeof(UnicodeString32))) {
+                u16 len = 0;
+                std::memcpy(&len, reinterpret_cast<const void*>(static_cast<uintptr_t>(r[0])), 2);
+                monitor = (len > 0u);
+            }
             const u32 dd = r[2];
-            if (!is_writable32(dd, 0x348u)) return st::ACCESS_VIOLATION;
-            std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(dd + 4u)), 0, 0x344u);
-            write_u16_str(dd + 0x004u, u"\\\\.\\DISPLAY1", 32u);
-            write_u16_str(dd + 0x044u, u"Microsoft Basic Render Driver", 128u);
-            write_u32(dd + 0x144u, 5u);  // DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE
-            write_u16_str(dd + 0x148u, u"PCI\\VEN_1414&DEV_008C", 128u);
-            write_u16_str(dd + 0x248u, u"\\Registry\\Machine\\System\\CurrentControlSet\\Control\\Video\\{504E5400-0001-4000-8000-000000000001}\\0000", 128u);
+            if (!is_writable32(dd, 4u)) return st::ACCESS_VIOLATION;
+            u32 cb = read_u32(dd);
+            if (cb < 0x44u) cb = 0x348u;
+            if (cb > 0x348u) cb = 0x348u;
+            if (!is_writable32(dd, cb)) return st::ACCESS_VIOLATION;
+            std::memset(reinterpret_cast<void*>(static_cast<uintptr_t>(dd + 4u)), 0, cb - 4u);
+            write_u16_str(dd + 0x004u, monitor ? u"\\\\.\\DISPLAY1\\Monitor0" : u"\\\\.\\DISPLAY1", 32u);
+            if (cb >= 0x144u) {
+                write_u16_str(dd + 0x044u, monitor ? u"Generic PnP Monitor" : u"Microsoft Basic Render Driver", 128u);
+            }
+            if (cb >= 0x148u) {
+                write_u32(dd + 0x144u, monitor ? 3u : 5u);  // ACTIVE|ATTACHED vs ATTACHED_TO_DESKTOP|PRIMARY_DEVICE
+            }
+            if (cb >= 0x248u) {
+                const char16_t* id = !monitor ? u"ROOT\\DISPLAY"
+                                   : (r[3] & 1u) ? u"\\\\?\\DISPLAY#PNT0001#1&0&0#{e6f07b5f-ee97-4a90-b076-33f57bf4eaa7}"
+                                                 : u"MONITOR\\Default_Monitor";
+                write_u16_str(dd + 0x148u, id, 128u);
+            }
+            if (cb >= 0x348u) {
+                write_u16_str(dd + 0x248u, u"", 128u);
+            }
             return st::SUCCESS;
         }
         case 0x1014u: {  // NtUserEnumDisplaySettings(pustrDev, iModeNum, lpDevMode, dwFlags) -> NTSTATUS

@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <optional>
 
 #include <dynarmic/interface/A32/a32.h>
@@ -247,11 +248,149 @@ void dump_regs(const Arm32State& st) {
             st.r[8], st.r[9], st.r[10], st.r[11], st.r[12]);
 }
 
+thread_local jit::Jit* t_active_cpu = nullptr;
+thread_local Memory32* t_active_mem = nullptr;
+thread_local Cp15Wp81* t_active_cp15 = nullptr;
+
+struct ActiveEngineGuard {
+    jit::Jit* prev_cpu = nullptr;
+    Memory32* prev_mem = nullptr;
+    Cp15Wp81* prev_cp15 = nullptr;
+    ActiveEngineGuard(jit::Jit* cpu, Memory32* mem, Cp15Wp81* cp15)
+        : prev_cpu(t_active_cpu), prev_mem(t_active_mem), prev_cp15(t_active_cp15) {
+        t_active_cpu = cpu;
+        t_active_mem = mem;
+        t_active_cp15 = cp15;
+    }
+    ~ActiveEngineGuard() {
+        t_active_cpu = prev_cpu;
+        t_active_mem = prev_mem;
+        t_active_cp15 = prev_cp15;
+    }
+};
+
+u32 ensure_cb_trampoline() {
+    static std::mutex mu;
+    static u32 tramp = 0;
+    std::lock_guard<std::mutex> lk(mu);
+    if (!tramp) {
+        u32 base = 0;
+        if (nt_success(alloc_guest32(base, 4096u, PAGE_EXECUTE_READWRITE))) {
+            const u16 svc_fc = 0xDFFCu;  // Thumb-1: svc #0xFC
+            std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(base)), &svc_fc, sizeof(svc_fc));
+            tramp = base;
+        }
+    }
+    return tramp;
+}
+
 }  // namespace
 
 void request_stop() { g_stop_requested.store(true, std::memory_order_relaxed); }
 void clear_stop() { g_stop_requested.store(false, std::memory_order_relaxed); }
 bool stop_requested() { return g_stop_requested.load(std::memory_order_relaxed); }
+
+u32 call_arm32_callback(Arm32State& st, u32 fn_addr, u32 a0, u32 a1, u32 a2, u32 a3) {
+    jit::Jit* cpu = t_active_cpu;
+    Memory32* mem = t_active_mem;
+    Cp15Wp81* cp15 = t_active_cp15;
+    if (!cpu || !mem || !fn_addr) return 0u;
+    const u32 tramp = ensure_cb_trampoline();
+    if (!tramp) return 0u;
+
+    const auto saved_regs = cpu->Regs();
+    const auto saved_ext = cpu->ExtRegs();
+    const u32 saved_cpsr = cpu->Cpsr();
+    const u32 saved_fpscr = cpu->Fpscr();
+    const Arm32State saved_st = st;
+    const bool saved_faulted = mem->faulted;
+    const bool saved_svc_pending = mem->svc_pending;
+    const bool saved_udf_syscall = mem->udf_syscall;
+    const u32 saved_svc_imm = mem->svc_imm;
+    const u32 saved_tpidrurw = cp15 ? cp15->tpidrurw : st.tpidrurw;
+
+    cpu->Regs()[0] = a0;
+    cpu->Regs()[1] = a1;
+    cpu->Regs()[2] = a2;
+    cpu->Regs()[3] = a3;
+    cpu->Regs()[13] = (saved_regs[13] - 16u) & ~7u;
+    cpu->Regs()[14] = tramp | 1u;
+    cpu->Regs()[15] = fn_addr & ~1u;
+    cpu->SetCpsr((saved_cpsr & 0xFE0FFC20u) | ((fn_addr & 1u) ? 0x30u : 0x10u));
+    cpu->ClearExclusiveState();
+    mem->faulted = false;
+
+    u32 ret = 0u;
+    while (!st.terminated && !mem->faulted && !stop_requested()) {
+        mem->svc_pending = false;
+        mem->udf_syscall = false;
+        set_last_guest_pc(cpu->Regs()[15]);
+        HaltReason hr = cpu->Run();
+        cpu->ClearHalt(hr);
+
+        for (int i = 0; i < 16; ++i) st.r[i] = cpu->Regs()[i];
+        set_last_guest_pc(st.r[15]);
+        st.cpsr = cpu->Cpsr();
+        st.fpscr = cpu->Fpscr();
+        if (cp15) st.tpidrurw = cp15->tpidrurw;
+
+        if (mem->faulted) {
+            PN_INFO("[wp81-cb] fault in callback fn=0x%08x: %s at addr=%08x pc=%08x",
+                    fn_addr, st.fault_reason.c_str(), st.fault_addr, st.fault_pc);
+            break;
+        }
+        if (mem->svc_pending) {
+            if (mem->svc_imm == 0xFCu) {
+                ret = cpu->Regs()[0];
+                break;
+            }
+            if (mem->udf_syscall) cpu->Regs()[15] = st.r[15] + 2;
+            st.lr_at_syscall = st.r[14];
+            if (mem->svc_imm == 1 || mem->udf_syscall) {
+                const u32 ssn = st.r[12];
+                const u32 result = dispatch_syscall32(ssn, st.r, st.r[13], st);
+                if (st.context_replaced) {
+                    st.context_replaced = false;
+                    for (int i = 0; i < 15; ++i) cpu->Regs()[i] = st.r[i];
+                    cpu->Regs()[15] = st.r[15] & ~1u;
+                    cpu->SetCpsr((st.cpsr & 0xFE0FFC20u) | ((st.r[15] & 1u) ? 0x30u : 0x10u));
+                } else {
+                    st.r[0] = result;
+                    cpu->Regs()[0] = result;
+                }
+            } else {
+                const u32 result = dispatch_syscall32(mem->svc_imm, st.r, st.r[13], st);
+                st.r[0] = result;
+                cpu->Regs()[0] = result;
+            }
+        }
+    }
+
+    const bool cb_terminated = st.terminated;
+    const bool cb_proc_terminated = st.process_terminated;
+    const u32 cb_exit_status = st.exit_status;
+    const u64 cb_syscalls = st.syscalls;
+
+    cpu->Regs() = saved_regs;
+    cpu->ExtRegs() = saved_ext;
+    cpu->SetCpsr(saved_cpsr);
+    cpu->SetFpscr(saved_fpscr);
+    cpu->ClearExclusiveState();
+    if (cp15) cp15->tpidrurw = saved_tpidrurw;
+
+    st = saved_st;
+    st.syscalls = cb_syscalls;
+    if (cb_terminated) {
+        st.terminated = true;
+        st.process_terminated = cb_proc_terminated;
+        st.exit_status = cb_exit_status;
+    }
+    mem->faulted = cb_terminated ? mem->faulted : saved_faulted;
+    mem->svc_pending = saved_svc_pending;
+    mem->udf_syscall = saved_udf_syscall;
+    mem->svc_imm = saved_svc_imm;
+    return ret;
+}
 
 int run_arm32_loop(Arm32State& st, u64 max_syscalls) {
     Memory32 mem{};
@@ -284,6 +423,7 @@ int run_arm32_loop(Arm32State& st, u64 max_syscalls) {
 
     jit::Jit cpu(cfg);
     mem.cpu = &cpu;
+    ActiveEngineGuard guard(&cpu, &mem, cp15.get());
     for (int i = 0; i < 15; ++i) cpu.Regs()[i] = st.r[i];
     cpu.Regs()[15] = st.r[15] & ~1u;
     cpu.SetCpsr((st.cpsr & 0xFE0FFC20u) | 0x30u);  // USR + Thumb

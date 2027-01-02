@@ -1378,16 +1378,42 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     }
     if (std::strcmp(name, "NtOpenFile") == 0) {
         const u32 h_ptr = arg32(r, sp, 0);
+        const u32 access = arg32(r, sp, 1);
+        const u32 oa32_addr = arg32(r, sp, 2);
         auto* h64 = scratch.alloc<u64>(1);
         if (!h64) return st::NO_MEMORY;
         NTSTATUS s = call_nt64("NtOpenFile", {
             reinterpret_cast<u64>(h64),
-            arg32(r, sp, 1),
-            widen_oa(arg32(r, sp, 2)),
+            access,
+            widen_oa(oa32_addr),
             narrow_iosb(arg32(r, sp, 3)),
             arg32(r, sp, 4),
             arg32(r, sp, 5),
         });
+        if (s == 0xC0000034u && (access & 0x01000000u) != 0u) {
+            static std::atomic<u32> s_open_miss_logs{0};
+            if (s_open_miss_logs.fetch_add(1, std::memory_order_relaxed) < 15u) {
+                std::string path;
+                if (oa32_addr && is_valid_mem32(oa32_addr, sizeof(ObjectAttributes32))) {
+                    ObjectAttributes32 a32{};
+                    std::memcpy(&a32, reinterpret_cast<const void*>(static_cast<uintptr_t>(oa32_addr)), sizeof(a32));
+                    if (a32.ObjectName && is_valid_mem32(a32.ObjectName, sizeof(UnicodeString32))) {
+                        UnicodeString32 u32s{};
+                        std::memcpy(&u32s, reinterpret_cast<const void*>(static_cast<uintptr_t>(a32.ObjectName)), sizeof(u32s));
+                        const u32 nchars = u32s.Length / 2u;
+                        if (u32s.Buffer && nchars > 0u && nchars < 512u && is_valid_mem32(u32s.Buffer, nchars * 2u)) {
+                            const auto* wbuf = reinterpret_cast<const u16*>(static_cast<uintptr_t>(u32s.Buffer));
+                            path.reserve(nchars);
+                            for (u32 i = 0; i < nchars; ++i) {
+                                const u16 ch = wbuf[i];
+                                path.push_back((ch >= 0x20u && ch < 0x7Fu) ? static_cast<char>(ch) : '?');
+                            }
+                        }
+                    }
+                }
+                PN_INFO("[wp81-open-miss] NtOpenFile(access=0x%08x path=\"%s\") -> 0xc0000034", access, path.c_str());
+            }
+        }
         if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
         return s;
     }
