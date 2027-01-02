@@ -787,7 +787,7 @@ void set_runtime_entry_info(u32 ntdll_base, u32 ldr_init_thunk, u32 rtl_user_thr
     g_rt_peb32.store(peb32, std::memory_order_relaxed);
 }
 
-NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserve, u32 /*create_flags*/,
+NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserve, u32 create_flags,
                             u64* handle_out, u32* tid_out, u32* teb_out) {
     const u32 ntdll_base = g_rt_ntdll_base.load(std::memory_order_relaxed);
     const u32 ldr_init = g_rt_ldr_init.load(std::memory_order_relaxed);
@@ -841,14 +841,16 @@ NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserv
     };
     auto ready = std::make_shared<TidReady>();
 
+    const bool suspended = (create_flags & 1u) != 0;
     auto th = std::make_shared<Thread>();
     th->teb = teb_addr;
     th->start = start_routine;
     th->param = start_param;
+    th->suspend_count = suspended ? 1 : 0;
     const u64 h = handles().insert(th, 0x1FFFFFu);
 
     g_live_wp81_threads.fetch_add(1, std::memory_order_acq_rel);
-    std::thread([th, ready, start_routine, start_param, ntdll_base, ldr_init, rtl_start, peb32, teb_addr, stack_top]() {
+    std::thread([th, ready, suspended, start_routine, start_param, ntdll_base, ldr_init, rtl_start, peb32, teb_addr, stack_top]() {
         // Derive TID from host thread ID so it is globally unique across all WP8.1 processes
         // (matching PocketNT's trap.cpp); CoreMessaging indexes clients system-wide by TID.
         const u32 tid32 = static_cast<u32>(static_cast<u64>(gettid()) * 8u + 4u);
@@ -863,6 +865,18 @@ NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserv
             ready->done = true;
         }
         ready->cv.notify_one();
+        if (suspended) {
+            std::unique_lock lk(wait_mutex());
+            wait_cv().wait(lk, [&] { return th->suspend_count == 0 || th->ending || process().exiting; });
+        }
+        if (th->ending || process().exiting) {
+            g_live_wp81_threads.fetch_sub(1, std::memory_order_acq_rel);
+            std::lock_guard lk(wait_mutex());
+            th->exit_status = th->ending_status;
+            th->exited = true;
+            wake_object(*th);
+            return;
+        }
         t_self = th.get();
         Arm32State st{};
         st.tpidrurw = teb_addr;
@@ -908,11 +922,11 @@ NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserv
     if (tid_out) *tid_out = tid32;
     if (teb_out) *teb_out = teb_addr;
 
-    PN_INFO("[wp81-thread] spawning tid=0x%x start=0x%08x param=0x%08x teb=0x%08x",
-            tid32, start_routine, start_param, teb_addr);
+    PN_INFO("[wp81-thread] spawning tid=0x%x start=0x%08x param=0x%08x teb=0x%08x suspended=%d",
+            tid32, start_routine, start_param, teb_addr, suspended ? 1 : 0);
     if (g_verbose >= 1) {
-        std::fprintf(stderr, "[wp81-thread] spawning tid=0x%x start=0x%08x param=0x%08x teb=0x%08x\n",
-                     tid32, start_routine, start_param, teb_addr);
+        std::fprintf(stderr, "[wp81-thread] spawning tid=0x%x start=0x%08x param=0x%08x teb=0x%08x suspended=%d\n",
+                     tid32, start_routine, start_param, teb_addr, suspended ? 1 : 0);
         std::fflush(stderr);
     }
 
@@ -2035,7 +2049,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
                 publish_wnf(0x418A063EA3BD4875ull, &one, sizeof(one));  // WNF_SHL_OOBE_PROCESS_COMPLETE
                 PN_INFO("[wp81-boot] published WP8.1 shell boot WNF gates (tick=%d)", ticks_since_mobileui);
             }
-            if (ticks_since_mobileui >= 240) {
+            if (ticks_since_mobileui >= 240 && !saw_flip) {
                 started_starthost = true;
                 push_line("LAUNCHING STARTHOST.EXE", "PROGRAMS\\START\\STARTHOST.EXE");
                 int sp = 0;
