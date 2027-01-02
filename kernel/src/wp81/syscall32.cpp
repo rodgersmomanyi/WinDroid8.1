@@ -1599,6 +1599,39 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             arg32(r, sp, 8),
         });
     }
+    if (std::strcmp(name, "NtReadFileScatter") == 0 || std::strcmp(name, "NtWriteFileGather") == 0) {
+        const bool is_write = (name[2] == 'W');
+        const u32 seg_arr = arg32(r, sp, 5);
+        const u32 len = arg32(r, sp, 6);
+        if (len > 256u * 1024u * 1024u) return st::INVALID_PARAMETER;
+        const u32 nseg = (len + 4095u) / 4096u;
+        std::vector<u64> segs;
+        if (nseg > 0) {
+            if (!seg_arr || !is_valid_mem32(seg_arr, nseg * 8u)) return st::ACCESS_VIOLATION;
+            segs.resize(nseg);
+            u32 left = len;
+            for (u32 i = 0; i < nseg; ++i) {
+                const u32 pg = read_u32(seg_arr + i * 8u);
+                const u32 chunk = std::min<u32>(left, 4096u);
+                if (!(is_write ? is_valid_mem32(pg, chunk) : is_writable_mem32(pg, chunk))) {
+                    return st::ACCESS_VIOLATION;
+                }
+                segs[i] = static_cast<u64>(pg);
+                left -= chunk;
+            }
+        }
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            expand_handle(arg32(r, sp, 1)),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            narrow_iosb(arg32(r, sp, 4)),
+            nseg ? reinterpret_cast<u64>(segs.data()) : 0ull,
+            len,
+            arg32(r, sp, 7),
+            arg32(r, sp, 8),
+        });
+    }
     if (std::strcmp(name, "NtSetInformationFile") == 0) {
         const u32 cls = arg32(r, sp, 4);
         const u32 buf = arg32(r, sp, 2);
@@ -3786,6 +3819,15 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     }
     if (std::strcmp(name, "NtFlushBuffersFile") == 0) {
         return call_nt64(name, {expand_handle(arg32(r, sp, 0)), narrow_iosb(arg32(r, sp, 1))});
+    }
+    if (std::strcmp(name, "NtFlushBuffersFileEx") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            narrow_iosb(arg32(r, sp, 4)),
+        });
     }
     if (std::strcmp(name, "NtCancelIoFile") == 0) {
         return call_nt64(name, {expand_handle(arg32(r, sp, 0)), narrow_iosb(arg32(r, sp, 1))});
