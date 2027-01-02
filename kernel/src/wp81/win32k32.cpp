@@ -1414,6 +1414,17 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
             }
             return res;
         }
+        case 0x1016u: {  // NtCompositionInputThread(hEvent1, hEvent2, pCallback, bFlag) -> NTSTATUS
+            handled = true;
+            auto ev1 = (t_self && r[0]) ? handles().get(r[0]) : nullptr;
+            auto ev2 = (t_self && r[1]) ? handles().get(r[1]) : nullptr;
+            while (!stop_requested() &&
+                   (!ev1 || !ev1->signaled(t_self)) &&
+                   (!ev2 || !ev2->signaled(t_self))) {
+                ::usleep(50'000);
+            }
+            return st::SUCCESS;
+        }
         case 0x10e3u: {  // NtTokenManagerThread(pInfo_0x4c) -> NTSTATUS
             handled = true;
             if (!is_readable32(r[0], 0x4Cu)) return st::ACCESS_VIOLATION;

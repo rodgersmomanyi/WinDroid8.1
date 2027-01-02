@@ -394,25 +394,27 @@ NTSYS(NtUserDisplayConfigGetDeviceInfo) {
     // To DXGI of the phone's Windows: DISPLAYCONFIG_GET_DISPLAY_INFO, the same adapters and the output. The second
     // is what the window manager asks for; it looks at the mode as well.
     case -2: case -11: {
-        if (size < 0x7F0) return st::INVALID_PARAMETER;
+        if (size < 0x77C) return st::INVALID_PARAMETER;
         std::memset(gp<void>(p + 0x14), 0, size - 0x14);
         describe_adapters(p, gpu);
         if (*gp<i32>(p + 0x10) < 0) return st::SUCCESS;  // no source: only the adapter is wanted
         gp<i32>(p + 0x66C)[2] = g_config.screen_w;       // where it is on the desktop
         gp<i32>(p + 0x66C)[3] = g_config.screen_h;
         put(p + 0x67C, u"\\\\.\\DISPLAY1");
-        *gp<u32>(p + 0x784) = static_cast<u32>(g_config.screen_w);
-        *gp<u32>(p + 0x788) = static_cast<u32>(g_config.screen_h);
-        *gp<u32>(p + 0x790) = 60;  // refreshed so often in a second,
-        *gp<u32>(p + 0x794) = 1;
-        *gp<u32>(p + 0x798) = 1;  // not rotated,
-        *gp<u32>(p + 0x79C) = 1;  // line by line
-        *gp<u32>(p + 0x7EC) = 6;  // the primary one, and no copy of another
-        std::memcpy(gp<void>(p + 0x7A0), gp<void>(p + 0x66C), 16);
-        *gp<u64>(p + 0x7B0) = wp81::active() ? 0x00010001ull : the_monitor();
-        *gp<u32>(p + 0x7B8) = 8;  // bits per colour
-        constexpr u32 kSrgb[] = {655, 338, 307, 614, 154, 61, 320, 337};  // red, green, blue, white: {x, y} / 1024
-        std::memcpy(gp<void>(p + 0x7C0), kSrgb, sizeof kSrgb);
+        if (size >= 0x7F0) {
+            *gp<u32>(p + 0x784) = static_cast<u32>(g_config.screen_w);
+            *gp<u32>(p + 0x788) = static_cast<u32>(g_config.screen_h);
+            *gp<u32>(p + 0x790) = 60;  // refreshed so often in a second,
+            *gp<u32>(p + 0x794) = 1;
+            *gp<u32>(p + 0x798) = 1;  // not rotated,
+            *gp<u32>(p + 0x79C) = 1;  // line by line
+            *gp<u32>(p + 0x7EC) = 6;  // the primary one, and no copy of another
+            std::memcpy(gp<void>(p + 0x7A0), gp<void>(p + 0x66C), 16);
+            *gp<u64>(p + 0x7B0) = wp81::active() ? 0x00010001ull : the_monitor();
+            *gp<u32>(p + 0x7B8) = 8;  // bits per colour
+            constexpr u32 kSrgb[] = {655, 338, 307, 614, 154, 61, 320, 337};  // red, green, blue, white: {x, y} / 1024
+            std::memcpy(gp<void>(p + 0x7C0), kSrgb, sizeof kSrgb);
+        }
         return st::SUCCESS;
     }
     case -21:  // to DXGI: the adapter, first as the one that shows, then as the one that draws

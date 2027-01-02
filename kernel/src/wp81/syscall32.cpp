@@ -3456,6 +3456,14 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     if (std::strcmp(name, "NtSetUuidSeed") == 0) {
         return call_nt64(name, {arg32(r, sp, 0)});
     }
+    if (std::strcmp(name, "NtAddAtomEx") == 0) {
+        return call_nt64(name, {
+            arg32(r, sp, 0),
+            arg32(r, sp, 1),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+        });
+    }
     if (std::strcmp(name, "NtDeleteValueKey") == 0) {
         return call_nt64(name, {expand_handle(arg32(r, sp, 0)), widen_ustr(arg32(r, sp, 1))});
     }

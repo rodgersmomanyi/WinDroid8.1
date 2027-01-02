@@ -480,6 +480,8 @@ void seed_wp81_profiles(const std::string& root_dir) {
         "/Data/ProgramData",
         "/Data/DA0",
         "/Data/SystemData/Temp",
+        "/Windows/System32/Config/SystemProfile",
+        "/Windows/System32/Config/SystemProfile/AppData/Local",
         "/Users/Default",
         "/ProgramData",
         "/EFIESP",
