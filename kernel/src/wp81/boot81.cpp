@@ -1,6 +1,7 @@
 // WP8.1 ARM32 NT 6.3 entry points: --wp81-selftest, --wp81-probe, and --wp81-boot.
 #include "wp81.hpp"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/memfd.h>
@@ -460,39 +461,66 @@ void copy_file_if_missing(const std::string& src, const std::string& dst) {
     ::close(in);
 }
 
+void rm_tree_logged(const std::string& path) {
+    DIR* dir = ::opendir(path.c_str());
+    if (dir) {
+        while (struct dirent* ent = ::readdir(dir)) {
+            if (std::strcmp(ent->d_name, ".") == 0 || std::strcmp(ent->d_name, "..") == 0) continue;
+            const std::string child = path + "/" + ent->d_name;
+            struct stat st{};
+            if (::lstat(child.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+                rm_tree_logged(child);
+            } else {
+                const int rc = ::unlink(child.c_str());
+                PN_INFO("[wp81-cleanup] unlink %s -> rc=%d errno=%d", child.c_str(), rc, rc ? errno : 0);
+                std::fprintf(stderr, "[wp81-cleanup] unlink %s -> rc=%d errno=%d\n", child.c_str(), rc, rc ? errno : 0);
+            }
+        }
+        ::closedir(dir);
+    }
+    const int rc = ::rmdir(path.c_str());
+    PN_INFO("[wp81-cleanup] rmdir %s -> rc=%d errno=%d", path.c_str(), rc, rc ? errno : 0);
+    std::fprintf(stderr, "[wp81-cleanup] rmdir %s -> rc=%d errno=%d\n", path.c_str(), rc, rc ? errno : 0);
+    std::fflush(stderr);
+}
+
+bool dir_has_any(const std::string& dir, std::initializer_list<const char*> names) {
+    struct stat st{};
+    for (const char* n : names) {
+        const std::string p = dir + "/" + n;
+        if (::stat(p.c_str(), &st) == 0) return true;
+    }
+    return false;
+}
+
 void cleanup_shadow_system32(const std::string& root_dir) {
-    const std::string bases[] = {root_dir, root_dir + "/c"};
+    std::string clean_root = root_dir;
+    while (!clean_root.empty() && clean_root.back() == '/') clean_root.pop_back();
+    const std::string bases[] = {clean_root, clean_root + "/c"};
     for (const std::string& base : bases) {
         struct stat st_lower{}, st_upper{};
         const std::string lower_s32 = base + "/Windows/system32";
         const std::string upper_s32 = base + "/Windows/System32";
         if (::stat(lower_s32.c_str(), &st_lower) == 0 && ::stat(upper_s32.c_str(), &st_upper) == 0 &&
             st_lower.st_ino != st_upper.st_ino) {
-            const char* rels[] = {
-                "/Windows/System32/Config/SystemProfile/AppData/Local",
-                "/Windows/System32/Config/SystemProfile/AppData",
-                "/Windows/System32/Config/SystemProfile",
-                "/Windows/System32/Config",
-                "/Windows/System32",
-            };
-            for (const char* rel : rels) {
-                const std::string p = base + rel;
-                ::rmdir(p.c_str());
+            const bool lower_real = dir_has_any(lower_s32, {"NTDLL.DLL", "ntdll.dll", "wininit.exe", "WININIT.EXE"});
+            const bool upper_real = dir_has_any(upper_s32, {"NTDLL.DLL", "ntdll.dll", "wininit.exe", "WININIT.EXE"});
+            if (lower_real && !upper_real) {
+                PN_INFO("[wp81-cleanup] removing shadow dir %s (real=%s)", upper_s32.c_str(), lower_s32.c_str());
+                std::fprintf(stderr, "[wp81-cleanup] removing shadow dir %s (real=%s)\n", upper_s32.c_str(), lower_s32.c_str());
+                rm_tree_logged(upper_s32);
             }
         }
         const std::string lower_cfg = lower_s32 + "/config";
         const std::string upper_cfg = lower_s32 + "/Config";
         if (::stat(lower_cfg.c_str(), &st_lower) == 0 && ::stat(upper_cfg.c_str(), &st_upper) == 0 &&
             st_lower.st_ino != st_upper.st_ino) {
-            const char* rels[] = {
-                "/Windows/system32/Config/SystemProfile/AppData/Local",
-                "/Windows/system32/Config/SystemProfile/AppData",
-                "/Windows/system32/Config/SystemProfile",
-                "/Windows/system32/Config",
-            };
-            for (const char* rel : rels) {
-                const std::string p = base + rel;
-                ::rmdir(p.c_str());
+            const bool lower_real = dir_has_any(lower_cfg, {"SYSTEM", "system", "DEFAULT", "default"});
+            const bool upper_real = dir_has_any(upper_cfg, {"SYSTEM", "system", "DEFAULT", "default"});
+            if (lower_real && !upper_real) {
+                PN_INFO("[wp81-cleanup] removing shadow dir %s (real=%s)", upper_cfg.c_str(), lower_cfg.c_str());
+                std::fprintf(stderr, "[wp81-cleanup] removing shadow dir %s (real=%s)\n", upper_cfg.c_str(), lower_cfg.c_str());
+                rm_tree_logged(upper_cfg);
             }
         }
     }
