@@ -551,6 +551,33 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         std::strcmp(name, "NtQuerySystemEnvironmentValueEx") == 0) {
         return 0xC0000100u;  // STATUS_VARIABLE_NOT_FOUND
     }
+    if (std::strcmp(name, "NtSetSystemEnvironmentValue") == 0 ||
+        std::strcmp(name, "NtSetSystemEnvironmentValueEx") == 0 ||
+        std::strcmp(name, "NtAddBootEntry") == 0 ||
+        std::strcmp(name, "NtModifyBootEntry") == 0 ||
+        std::strcmp(name, "NtDeleteBootEntry") == 0 ||
+        std::strcmp(name, "NtSetBootEntryOrder") == 0 ||
+        std::strcmp(name, "NtSetBootOptions") == 0) {
+        return st::NOT_SUPPORTED;
+    }
+    if (std::strcmp(name, "NtEnumerateBootEntries") == 0 ||
+        std::strcmp(name, "NtEnumerateDriverEntries") == 0 ||
+        std::strcmp(name, "NtQueryBootEntryOrder") == 0 ||
+        std::strcmp(name, "NtQueryDriverEntryOrder") == 0) {
+        const u32 len_ptr = arg32(r, sp, 1);
+        if (!len_ptr || !is_writable_mem32(len_ptr, 4)) return st::ACCESS_VIOLATION;
+        write_u32(len_ptr, 0);
+        return st::SUCCESS;
+    }
+    if (std::strcmp(name, "NtEnumerateSystemEnvironmentValuesEx") == 0) {
+        const u32 len_ptr = arg32(r, sp, 2);
+        if (!len_ptr || !is_writable_mem32(len_ptr, 4)) return st::ACCESS_VIOLATION;
+        write_u32(len_ptr, 0);
+        return st::SUCCESS;
+    }
+    if (std::strcmp(name, "NtQueryBootOptions") == 0) {
+        return call_nt64(name, {arg32(r, sp, 0), arg32(r, sp, 1)});
+    }
     if (std::strcmp(name, "NtTraceControl") == 0) {
         const u32 ret_len = arg32(r, sp, 5);
         if (ret_len && is_writable_mem32(ret_len, 4)) write_u32(ret_len, 0);
