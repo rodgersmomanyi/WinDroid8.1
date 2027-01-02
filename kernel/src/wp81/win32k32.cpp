@@ -543,6 +543,9 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
             const u32 bid = s.dcomp_batch_id.fetch_add(1, std::memory_order_relaxed);
             if (r[1] && is_writable32(r[1], 4u)) write_u32(r[1], bid);
             write_u8(r[2], 1u);
+            if (bid <= 8u) {
+                PN_INFO("[wp81-w32k] NtDCompositionCommitChannel(chan=0x%08x wait=%u) -> bid=%u", r[0], r[3], bid);
+            }
             return st::SUCCESS;
         }
         case 0x101du:  // NtDCompositionConfirmFrame
@@ -580,6 +583,10 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
                 h_chan = s.dcomp_next_synth++;
             }
             write_u32(r[0], h_chan);
+            static std::atomic<u32> s_cc_logs{0};
+            if (s_cc_logs.fetch_add(1, std::memory_order_relaxed) < 8u) {
+                PN_INFO("[wp81-w32k] NtDCompositionCreateChannel -> chan=0x%08x", h_chan);
+            }
             return st::SUCCESS;
         }
         case 0x1023u: {  // NtDCompositionCreateResource(hChannel, resType, bShared, pResIdOut_u32) -> NTSTATUS

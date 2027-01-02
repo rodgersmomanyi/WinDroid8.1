@@ -712,10 +712,11 @@ static NTSTATUS create_token(Call& c, int rest) {
         // SECURITY\Policy\Accounts, so services.exe!ScCheckRequiredPrivileges rejects every custom
         // WP8.1 service account (WPCRITICAL, WPNETWORK, DefApps, ...) with 0x511 if these built-in
         // privileges are absent.
+        constexpr u64 kSeShutdown = 1ull << 19;
         constexpr u64 kSeChangeNotify = 1ull << 23;
         constexpr u64 kSeCreateGlobal = 1ull << 30;
         constexpr u64 kSeIncreaseWorkingSet = 1ull << 33;
-        i.privileges |= kSeChangeNotify;
+        i.privileges |= kSeChangeNotify | kSeShutdown;
         t->enabled |= kSeChangeNotify;
         const Sid kServiceSid(5, {6});
         for (const auto& g : i.groups) {

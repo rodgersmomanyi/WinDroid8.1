@@ -1557,21 +1557,6 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         });
     }
     if (std::strcmp(name, "NtQueryAttributesFile") == 0 || std::strcmp(name, "NtQueryFullAttributesFile") == 0) {
-        if (g_verbose >= 1 && std::strcmp(name, "NtQueryAttributesFile") == 0 &&
-            upcase(process().image_path).ends_with(u"\\SERVICES.EXE")) {
-            const std::string p = oa32_path_narrow(arg32(r, sp, 0));
-            std::string low;
-            low.reserve(p.size());
-            for (char ch : p) low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
-            if (low.size() >= 11 && low.compare(low.size() - 11, 11, "userenv.dll") == 0) {
-                static std::atomic<u32> s_userenv_dumps{0};
-                const u32 dump_idx = s_userenv_dumps.fetch_add(1, std::memory_order_relaxed);
-                if (dump_idx == 1u || dump_idx == 2u) {
-                    PN_INFO("[wp81-userenv-dump #%u] dumping last 128 syscalls before %s", dump_idx, p.c_str());
-                    dump_sys_ring(128u);
-                }
-            }
-        }
         return call_nt64(name, {
             widen_oa(arg32(r, sp, 0)),
             arg32(r, sp, 1),
@@ -3677,6 +3662,16 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     }
     if (std::strcmp(name, "NtFlushBuffersFile") == 0) {
         return call_nt64(name, {expand_handle(arg32(r, sp, 0)), narrow_iosb(arg32(r, sp, 1))});
+    }
+    if (std::strcmp(name, "NtCancelIoFile") == 0) {
+        return call_nt64(name, {expand_handle(arg32(r, sp, 0)), narrow_iosb(arg32(r, sp, 1))});
+    }
+    if (std::strcmp(name, "NtCancelIoFileEx") == 0) {
+        return call_nt64(name, {
+            expand_handle(arg32(r, sp, 0)),
+            arg32(r, sp, 1),
+            narrow_iosb(arg32(r, sp, 2)),
+        });
     }
     if (std::strcmp(name, "NtQueryVolumeInformationFile") == 0) {
         return call_nt64(name, {
