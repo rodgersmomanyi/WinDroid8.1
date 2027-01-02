@@ -46,21 +46,21 @@ struct SysTraceEntry {
     u32 r0 = 0, r1 = 0, r2 = 0, r3 = 0;
     u32 ret = 0;
 };
-thread_local SysTraceEntry g_sys_ring[32]{};
+thread_local SysTraceEntry g_sys_ring[128]{};
 thread_local u32 g_sys_ring_pos = 0;
 thread_local u32 g_sys_ring_count = 0;
 
 void record_sys_ring(u64 seq, u32 ssn, const char* name, u32 lr, u32 r0, u32 r1, u32 r2, u32 r3, u32 ret) {
-    g_sys_ring[g_sys_ring_pos & 31u] = {seq, ssn, name, lr, r0, r1, r2, r3, ret};
+    g_sys_ring[g_sys_ring_pos & 127u] = {seq, ssn, name, lr, r0, r1, r2, r3, ret};
     ++g_sys_ring_pos;
-    if (g_sys_ring_count < 32u) ++g_sys_ring_count;
+    if (g_sys_ring_count < 128u) ++g_sys_ring_count;
 }
 
 void dump_sys_ring() {
     const u32 n = g_sys_ring_count;
     const u32 start = g_sys_ring_pos - n;
     for (u32 i = 0; i < n; ++i) {
-        const auto& e = g_sys_ring[(start + i) & 31u];
+        const auto& e = g_sys_ring[(start + i) & 127u];
         PN_INFO("[wp81-tail #%llu] ssn=0x%04x %s lr=0x%08x (r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x",
                 static_cast<unsigned long long>(e.seq), e.ssn, e.name ? e.name : "unknown",
                 e.lr, e.r0, e.r1, e.r2, e.r3, e.ret);
@@ -105,6 +105,25 @@ u32 read_u32(u32 addr) {
 
 void write_u32(u32 addr, u32 v) {
     if (is_writable_mem32(addr, 4)) std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(addr)), &v, 4);
+}
+
+std::string oa32_path_narrow(u32 oa32_addr) {
+    if (!oa32_addr || !is_valid_mem32(oa32_addr, 12)) return {};
+    const u32 ustr_addr = read_u32(oa32_addr + 8);
+    if (!ustr_addr || !is_valid_mem32(ustr_addr, 8)) return {};
+    u16 byte_len = 0;
+    std::memcpy(&byte_len, reinterpret_cast<const void*>(static_cast<uintptr_t>(ustr_addr)), 2);
+    const u32 buf = read_u32(ustr_addr + 4);
+    const u32 nchars = std::min<u32>(byte_len / 2u, 256u);
+    if (!buf || nchars == 0 || !is_valid_mem32(buf, nchars * 2u)) return {};
+    const auto* w = reinterpret_cast<const u16*>(static_cast<uintptr_t>(buf));
+    std::string out;
+    out.reserve(nchars);
+    for (u32 i = 0; i < nchars; ++i) {
+        const u16 ch = w[i];
+        out.push_back((ch >= 0x20u && ch < 0x7Fu) ? static_cast<char>(ch) : '?');
+    }
+    return out;
 }
 
 u64 stack_arg32(u32 sp, int idx) {
@@ -3162,7 +3181,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         const bool log_conn = g_verbose >= 1 &&
                               (st.syscalls <= 2500 || g_post_loadkey_trace.load(std::memory_order_relaxed) > 0);
         std::u16string pname;
-        if (log_conn) {
+        if (g_verbose >= 1) {
             if (is_ex) {
                 const u32 oa32 = arg32(r, sp, 1);
                 if (oa32 && is_valid_mem32(oa32, sizeof(ObjectAttributes32))) {
@@ -3170,6 +3189,13 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
                 }
             } else {
                 pname = read_ustr32_str(arg32(r, sp, 1));
+            }
+        }
+        if (g_verbose >= 1 && !pname.empty() && narrow(pname).find("WindowsShutdown") != std::string::npos) {
+            static std::atomic<bool> s_dumped_shutdown{false};
+            if (!s_dumped_shutdown.exchange(true, std::memory_order_relaxed)) {
+                PN_INFO("[wp81-shutdown-dump] dumping last %u syscalls before %s", g_sys_ring_count, narrow(pname).c_str());
+                dump_sys_ring();
             }
         }
         const u32 flags = arg32(r, sp, 4) | kAlpcFrom32;
@@ -3237,6 +3263,17 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         auto* len64 = scratch.alloc<u64>(1);
         if (!len64) return st::NO_MEMORY;
         if (len_ptr32 && is_valid_mem32(len_ptr32, 4)) *len64 = read_u32(len_ptr32);
+        const bool post_load = g_verbose >= 1 && g_post_loadkey_trace.load(std::memory_order_relaxed) > 0;
+        u32 send_snap[16]{};
+        u32 send_nwords = 0;
+        if (post_load && send32 && (arg32(r, sp, 1) & 0x20000u) && is_valid_mem32(send32, 0x18)) {
+            u16 sdlen = 0;
+            std::memcpy(&sdlen, reinterpret_cast<const void*>(static_cast<uintptr_t>(send32 + 0)), 2);
+            send_nwords = std::min<u32>(16u, sdlen / 4u);
+            for (u32 i = 0; i < send_nwords && is_valid_mem32(send32 + 0x18 + i * 4, 4); ++i) {
+                send_snap[i] = read_u32(send32 + 0x18 + i * 4);
+            }
+        }
         NTSTATUS s = call_nt64(name, {
             port,
             arg32(r, sp, 1) | kAlpcFrom32,
@@ -3250,7 +3287,6 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         if (len_ptr32 && is_writable_mem32(len_ptr32, 4)) write_u32(len_ptr32, static_cast<u32>(*len64));
         if (g_verbose >= 1 && nt_success(s) && recv32 && (arg32(r, sp, 1) & 0x20000u) && is_valid_mem32(recv32, 0x18)) {
             static std::atomic<u32> s_rpc_rep_logs{0};
-            const bool post_load = g_post_loadkey_trace.load(std::memory_order_relaxed) > 0;
             if (post_load || s_rpc_rep_logs.fetch_add(1, std::memory_order_relaxed) < 40) {
                 u16 dlen = 0, type = 0;
                 std::memcpy(&dlen, reinterpret_cast<const void*>(static_cast<uintptr_t>(recv32 + 0)), 2);
@@ -3263,15 +3299,12 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
                     pos += static_cast<size_t>(std::snprintf(words + pos, sizeof(words) - pos, "%s%08x",
                                                              i ? " " : "", read_u32(recv32 + 0x18 + i * 4)));
                 }
-                if (post_load && send32 && is_valid_mem32(send32, 0x18)) {
-                    u16 sdlen = 0;
-                    std::memcpy(&sdlen, reinterpret_cast<const void*>(static_cast<uintptr_t>(send32 + 0)), 2);
-                    const u32 snwords = std::min<u32>(8, sdlen / 4);
-                    char swords[128]{};
+                if (post_load && send_nwords > 0) {
+                    char swords[200]{};
                     size_t spos = 0;
-                    for (u32 i = 0; i < snwords && is_valid_mem32(send32 + 0x18 + i * 4, 4) && spos + 10 < sizeof(swords); ++i) {
+                    for (u32 i = 0; i < send_nwords && spos + 10 < sizeof(swords); ++i) {
                         spos += static_cast<size_t>(std::snprintf(swords + spos, sizeof(swords) - spos, "%s%08x",
-                                                                  i ? " " : "", read_u32(send32 + 0x18 + i * 4)));
+                                                                  i ? " " : "", send_snap[i]));
                     }
                     std::fprintf(stderr, "<%d> [wp81-rpc-rep] port=0x%x dlen=%u type=0x%x id=%u words=%s send=%s\n",
                                  static_cast<int>(getpid()), static_cast<u32>(port), dlen, type, mid, words, swords);
@@ -3560,12 +3593,12 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     }
     if (std::strcmp(name, "NtLoadKey") == 0) {
         NTSTATUS s = call_nt64(name, {widen_oa(arg32(r, sp, 0)), widen_oa(arg32(r, sp, 1))});
-        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(250u, std::memory_order_relaxed);
+        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(400u, std::memory_order_relaxed);
         return s;
     }
     if (std::strcmp(name, "NtLoadKey2") == 0) {
         NTSTATUS s = call_nt64(name, {widen_oa(arg32(r, sp, 0)), widen_oa(arg32(r, sp, 1)), arg32(r, sp, 2)});
-        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(250u, std::memory_order_relaxed);
+        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(400u, std::memory_order_relaxed);
         return s;
     }
     if (std::strcmp(name, "NtLoadKeyEx") == 0) {
@@ -3581,7 +3614,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         if (nt_success(s) && h_ptr && h64 && is_writable_mem32(h_ptr, 4)) {
             write_u32(h_ptr, static_cast<u32>(*h64));
         }
-        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(250u, std::memory_order_relaxed);
+        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(400u, std::memory_order_relaxed);
         return s;
     }
     if (std::strcmp(name, "NtUnloadKey") == 0) {
@@ -4054,12 +4087,59 @@ u32 dispatch_syscall32(u32 ssn, u32* r, u32 sp, Arm32State& st) {
                 }
             }
             if (g_verbose >= 1 && g_post_loadkey_trace.load(std::memory_order_relaxed) > 0) {
-                u32 rem = g_post_loadkey_trace.load(std::memory_order_relaxed);
-                while (rem > 0 && !g_post_loadkey_trace.compare_exchange_weak(rem, rem - 1, std::memory_order_relaxed)) {}
-                if (rem > 0) {
-                    PN_INFO("[wp81-postload #%llu] ssn=0x%04x %s lr=0x%08x (r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x",
-                            static_cast<unsigned long long>(st.syscalls), ssn, name, st.lr_at_syscall,
-                            r0_in, r1_in, r2_in, r3_in, s);
+                const bool is_open_or_create_file =
+                    std::strcmp(name, "NtOpenFile") == 0 || std::strcmp(name, "NtCreateFile") == 0;
+                const bool is_open_key =
+                    std::strcmp(name, "NtOpenKey") == 0 || std::strcmp(name, "NtOpenKeyEx") == 0;
+                const bool is_ioctl =
+                    std::strcmp(name, "NtDeviceIoControlFile") == 0 || std::strcmp(name, "NtFsControlFile") == 0;
+                const bool is_keep =
+                    (std::strcmp(name, "NtCreateFile") == 0 && s != 0xC0000035u) ||
+                    (std::strcmp(name, "NtOpenFile") == 0 && s != 0u) ||
+                    (is_open_key && !nt_success(s)) ||
+                    std::strcmp(name, "NtCreateKey") == 0 ||
+                    std::strcmp(name, "NtFlushKey") == 0 ||
+                    std::strcmp(name, "NtFlushBuffersFile") == 0 ||
+                    std::strcmp(name, "NtFlushBuffersFileEx") == 0 ||
+                    is_ioctl ||
+                    std::strcmp(name, "NtSetValueKey") == 0 ||
+                    std::strcmp(name, "NtLoadKey") == 0 ||
+                    std::strcmp(name, "NtLoadKey2") == 0 ||
+                    std::strcmp(name, "NtLoadKeyEx") == 0 ||
+                    std::strcmp(name, "NtUnloadKey") == 0 ||
+                    std::strcmp(name, "NtUnloadKey2") == 0 ||
+                    std::strcmp(name, "NtUnloadKeyEx") == 0 ||
+                    std::strcmp(name, "NtAlpcConnectPort") == 0 ||
+                    std::strcmp(name, "NtAlpcConnectPortEx") == 0 ||
+                    std::strcmp(name, "NtAlpcSendWaitReceivePort") == 0 ||
+                    std::strcmp(name, "NtQueryAttributesFile") == 0 ||
+                    std::strcmp(name, "NtQueryFullAttributesFile") == 0;
+                if (is_keep) {
+                    u32 rem = g_post_loadkey_trace.load(std::memory_order_relaxed);
+                    while (rem > 0 && !g_post_loadkey_trace.compare_exchange_weak(rem, rem - 1, std::memory_order_relaxed)) {}
+                    if (rem > 0) {
+                        if (is_open_or_create_file || is_open_key || std::strcmp(name, "NtCreateKey") == 0) {
+                            const std::string path = oa32_path_narrow(r2_in);
+                            PN_INFO("[wp81-postload #%llu] ssn=0x%04x %s lr=0x%08x (r0=%08x r1=%08x r2=%08x r3=%08x) path=\"%s\" -> 0x%08x",
+                                    static_cast<unsigned long long>(st.syscalls), ssn, name, st.lr_at_syscall,
+                                    r0_in, r1_in, r2_in, r3_in, path.c_str(), s);
+                        } else if (std::strcmp(name, "NtQueryAttributesFile") == 0 ||
+                                   std::strcmp(name, "NtQueryFullAttributesFile") == 0) {
+                            const std::string path = oa32_path_narrow(r0_in);
+                            PN_INFO("[wp81-postload #%llu] ssn=0x%04x %s lr=0x%08x path=\"%s\" -> 0x%08x",
+                                    static_cast<unsigned long long>(st.syscalls), ssn, name, st.lr_at_syscall,
+                                    path.c_str(), s);
+                        } else if (is_ioctl) {
+                            const u32 ioctl = is_valid_mem32(sp + 4u, 4) ? read_u32(sp + 4u) : 0u;
+                            PN_INFO("[wp81-postload #%llu] ssn=0x%04x %s lr=0x%08x (r0=%08x ioctl=0x%08x) -> 0x%08x",
+                                    static_cast<unsigned long long>(st.syscalls), ssn, name, st.lr_at_syscall,
+                                    r0_in, ioctl, s);
+                        } else {
+                            PN_INFO("[wp81-postload #%llu] ssn=0x%04x %s lr=0x%08x (r0=%08x r1=%08x r2=%08x r3=%08x) -> 0x%08x",
+                                    static_cast<unsigned long long>(st.syscalls), ssn, name, st.lr_at_syscall,
+                                    r0_in, r1_in, r2_in, r3_in, s);
+                        }
+                    }
                 }
             }
             if (g_verbose >= 1 && st.syscalls <= 2500) {
