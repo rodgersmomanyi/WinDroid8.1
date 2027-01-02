@@ -1656,8 +1656,8 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
         RegistryLock lk;
         std::shared_ptr<RegNode> ap_params;
         if (nt_success(reg_open(u"\\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001\\services\\AccountProvSvc\\Parameters", false, ap_params))) {
-            const u32 zero = 0;
-            reg_set_value(*ap_params, u"FailureCount", reg::REG_DWORD, &zero, sizeof(zero));
+            const u8 zero[4] = {0, 0, 0, 0};
+            reg_set_value(*ap_params, u"FailureCount", reg::REG_DWORD, zero, sizeof(zero));
         }
     }
 
