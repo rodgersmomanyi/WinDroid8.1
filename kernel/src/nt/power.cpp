@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <unistd.h>
 
 #include "../ke.hpp"
 #include "../log.hpp"
@@ -242,6 +243,19 @@ NTSYS(NtPowerInformation) {
     switch (level) {
         case 0x04: return answer(capabilities());
         case 0x05: return answer(battery());
+        case 0x0B: {  // ProcessorInformation: array of 24-byte PROCESSOR_POWER_INFORMATION
+            if (in || !len) return st::INVALID_PARAMETER;
+            if (len < 24) return st::BUFFER_TOO_SMALL;
+            std::memset(gp<void>(out), 0, len);
+            const long online = ::sysconf(_SC_NPROCESSORS_ONLN);
+            const u32 ncpu = online > 0 ? static_cast<u32>(online) : 1u;
+            const u32 cpus = std::max<u32>(1, std::min<u32>(len / 24, ncpu));
+            for (u32 i = 0; i < cpus; ++i) {
+                const u32 entry[6] = {i, 2000, 2000, 2000, 0, 0};
+                std::memcpy(gp<u8>(out) + static_cast<size_t>(i) * 24, entry, 24);
+            }
+            return st::SUCCESS;
+        }
         case 0x0C: {  // SystemPowerInformation {idleness at which it would sleep, idleness, seconds until then, cooling}
             const u32 a[4] = {0, 0, 0, 2};  // it does not count them; no fan and no thermal zone
             return answer(a);

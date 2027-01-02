@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <condition_variable>
 #include <csignal>
 #include <cstddef>
 #include <cstdio>
@@ -772,7 +773,6 @@ std::atomic<u32> g_rt_ntdll_base{0};
 std::atomic<u32> g_rt_ldr_init{0};
 std::atomic<u32> g_rt_rtl_start{0};
 std::atomic<u32> g_rt_peb32{0};
-std::atomic<u32> g_next_wp81_tid{0x1004u};
 std::atomic<int> g_live_wp81_threads{1};
 
 }  // namespace
@@ -805,7 +805,6 @@ NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserv
     const u32 stack_top = (stack_base + stack_sz - 0x100u) & ~7u;
 
     const u32 pid32 = static_cast<u32>(process().pid ? process().pid : static_cast<u64>(getpid()) * 8u);
-    const u32 tid32 = g_next_wp81_tid.fetch_add(4, std::memory_order_relaxed);
 
     auto put_u32 = [](u32 addr, u32 v) {
         std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(addr)), &v, 4);
@@ -821,39 +820,48 @@ NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserv
     teb->StackLimit = stack_base;
     teb->Self = teb_addr;
     teb->ClientId.UniqueProcess = pid32;
-    teb->ClientId.UniqueThread = tid32;
+    teb->ClientId.UniqueThread = 0;
     teb->ProcessEnvironmentBlock = peb32;
     teb->CurrentLocale = 0x0409u;
     // Leave TEB32+0x1A8 (ActivationContextStackPointer) as 0 (matching ntoskrnl!PspCreateThread);
     // ntdll!RtlFreeActivationContextStack calls RtlFreeHeap on any non-NULL pointer at thread exit.
     put_u32(teb_addr + 0x1D4, 0x4D8u);
     put_u32(teb_addr + 0x6B4, pid32);
-    put_u32(teb_addr + 0x6B8, tid32);
+    put_u32(teb_addr + 0x6B8, 0);
     put_u16(teb_addr + 0xBF8 + 2, 261 * 2);
     put_u32(teb_addr + 0xBF8 + 4, teb_addr + 0xC00);
     put_u32(teb_addr + 0xE0C, stack_base);
 
+    struct TidReady {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool done = false;
+        u32 tid = 0;
+    };
+    auto ready = std::make_shared<TidReady>();
+
     auto th = std::make_shared<Thread>();
-    th->tid = tid32;
     th->teb = teb_addr;
     th->start = start_routine;
     th->param = start_param;
     const u64 h = handles().insert(th, 0x1FFFFFu);
-    register_thread(th);
-    if (handle_out) *handle_out = h;
-    if (tid_out) *tid_out = tid32;
-    if (teb_out) *teb_out = teb_addr;
-
-    PN_INFO("[wp81-thread] spawning tid=0x%x start=0x%08x param=0x%08x teb=0x%08x",
-            tid32, start_routine, start_param, teb_addr);
-    if (g_verbose >= 1) {
-        std::fprintf(stderr, "[wp81-thread] spawning tid=0x%x start=0x%08x param=0x%08x teb=0x%08x\n",
-                     tid32, start_routine, start_param, teb_addr);
-        std::fflush(stderr);
-    }
 
     g_live_wp81_threads.fetch_add(1, std::memory_order_acq_rel);
-    std::thread([th, start_routine, start_param, ntdll_base, ldr_init, rtl_start, peb32, teb_addr, stack_top]() {
+    std::thread([th, ready, start_routine, start_param, ntdll_base, ldr_init, rtl_start, peb32, teb_addr, stack_top]() {
+        // Derive TID from host thread ID so it is globally unique across all WP8.1 processes
+        // (matching PocketNT's trap.cpp); CoreMessaging indexes clients system-wide by TID.
+        const u32 tid32 = static_cast<u32>(static_cast<u64>(gettid()) * 8u + 4u);
+        auto* teb_p = reinterpret_cast<Teb32*>(static_cast<uintptr_t>(teb_addr));
+        teb_p->ClientId.UniqueThread = tid32;
+        std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(teb_addr + 0x6B8)), &tid32, 4);
+        th->tid = tid32;
+        register_thread(th);
+        {
+            std::lock_guard<std::mutex> lk(ready->mu);
+            ready->tid = tid32;
+            ready->done = true;
+        }
+        ready->cv.notify_one();
         t_self = th.get();
         Arm32State st{};
         st.tpidrurw = teb_addr;
@@ -888,6 +896,24 @@ NTSTATUS spawn_arm32_thread(u32 start_routine, u32 start_param, u32 stack_reserv
             wake_object(*th);
         }
     }).detach();
+
+    u32 tid32 = 0;
+    {
+        std::unique_lock<std::mutex> lk(ready->mu);
+        ready->cv.wait(lk, [&] { return ready->done; });
+        tid32 = ready->tid;
+    }
+    if (handle_out) *handle_out = h;
+    if (tid_out) *tid_out = tid32;
+    if (teb_out) *teb_out = teb_addr;
+
+    PN_INFO("[wp81-thread] spawning tid=0x%x start=0x%08x param=0x%08x teb=0x%08x",
+            tid32, start_routine, start_param, teb_addr);
+    if (g_verbose >= 1) {
+        std::fprintf(stderr, "[wp81-thread] spawning tid=0x%x start=0x%08x param=0x%08x teb=0x%08x\n",
+                     tid32, start_routine, start_param, teb_addr);
+        std::fflush(stderr);
+    }
 
     return st::SUCCESS;
 }

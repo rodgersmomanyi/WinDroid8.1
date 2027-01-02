@@ -22,7 +22,7 @@ namespace pn {
 namespace {
 
 enum Kind : u32 { Notification, Resiliency, Activator, SuspendResume, Task, Signal, Profile, ActivatorV2, kKinds };
-constexpr u32 kClients = 0x64;  // that the driver has numbers for
+constexpr u32 kClients = 0x10000;  // WP8.1 assigns client IDs in the 0x400+ range
 
 enum What : u32 { Connect = 0, Activation = 4, TaskReference = 7, ProfileReference = 9, Activate = 0xA, Renew = 0xB, Deactivate = 0xD };
 
