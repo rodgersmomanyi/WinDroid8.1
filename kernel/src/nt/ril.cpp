@@ -8,6 +8,7 @@
 
 #include "../log.hpp"
 #include "../vm.hpp"
+#include "../wp81/wp81.hpp"
 #include "afd.hpp"
 
 namespace pn {
@@ -32,13 +33,34 @@ struct RilRespHeader {
     u32 cmd_id;
     u64 context;
 };
+
+struct RilReqHeader32 {
+    u32 type;     // 3 = request
+    u32 cmd_id;
+    u32 context;
+};
+
+struct RilRespHeader32 {
+    u32 type;        // 4 = response
+    u32 result_code; // 1 = RIL_RESULT_OK, 2 = RIL_RESULT_ERROR
+    u32 cmd_id;
+    u32 context;
+};
 #pragma pack(pop)
 
 void push_reply(RilState& st, u32 result_code, u32 cmd_id, u64 ctx, const void* payload = nullptr, size_t plen = 0) {
-    std::vector<u8> msg(sizeof(RilRespHeader) + plen);
-    RilRespHeader hdr{4, result_code, cmd_id, ctx};
-    std::memcpy(msg.data(), &hdr, sizeof(hdr));
-    if (payload && plen) std::memcpy(msg.data() + sizeof(hdr), payload, plen);
+    std::vector<u8> msg;
+    if (wp81::active()) {
+        msg.resize(sizeof(RilRespHeader32) + plen);
+        RilRespHeader32 hdr{4, result_code, cmd_id, static_cast<u32>(ctx)};
+        std::memcpy(msg.data(), &hdr, sizeof(hdr));
+        if (payload && plen) std::memcpy(msg.data() + sizeof(hdr), payload, plen);
+    } else {
+        msg.resize(sizeof(RilRespHeader) + plen);
+        RilRespHeader hdr{4, result_code, cmd_id, ctx};
+        std::memcpy(msg.data(), &hdr, sizeof(hdr));
+        if (payload && plen) std::memcpy(msg.data() + sizeof(hdr), payload, plen);
+    }
     std::lock_guard lk(st.mu);
     st.replies.push_back(std::move(msg));
 }
@@ -72,14 +94,25 @@ NTSTATUS ril_read(Call& c, const std::shared_ptr<File>& f, u64 buf, u32 len) {
 }
 
 NTSTATUS ril_write(Call& c, const std::shared_ptr<File>& f, u64 buf, u32 len) {
-    if (len < sizeof(RilReqHeader)) return st::INVALID_PARAMETER;
     RilReqHeader req{};
-    std::memcpy(&req, gp<void>(buf), sizeof(req));
-    const u32 plen = len - static_cast<u32>(sizeof(RilReqHeader));
+    size_t hdr_sz = sizeof(RilReqHeader);
+    if (wp81::active()) {
+        if (len < sizeof(RilReqHeader32)) return st::INVALID_PARAMETER;
+        RilReqHeader32 req32{};
+        std::memcpy(&req32, gp<void>(buf), sizeof(req32));
+        req.type = req32.type;
+        req.cmd_id = req32.cmd_id;
+        req.context = req32.context;
+        hdr_sz = sizeof(RilReqHeader32);
+    } else {
+        if (len < sizeof(RilReqHeader)) return st::INVALID_PARAMETER;
+        std::memcpy(&req, gp<void>(buf), sizeof(req));
+    }
+    const u32 plen = len - static_cast<u32>(hdr_sz);
     u32 p0 = 0, p1 = 0, p2 = 0;
-    if (plen >= 4) std::memcpy(&p0, gp<u8>(buf) + sizeof(RilReqHeader), 4);
-    if (plen >= 8) std::memcpy(&p1, gp<u8>(buf) + sizeof(RilReqHeader) + 4, 4);
-    if (plen >= 12) std::memcpy(&p2, gp<u8>(buf) + sizeof(RilReqHeader) + 8, 4);
+    if (plen >= 4) std::memcpy(&p0, gp<u8>(buf) + hdr_sz, 4);
+    if (plen >= 8) std::memcpy(&p1, gp<u8>(buf) + hdr_sz + 4, 4);
+    if (plen >= 12) std::memcpy(&p2, gp<u8>(buf) + hdr_sz + 8, 4);
     PN_INFO("[ril] req type=%u cmd=%u (0x%x) plen=%u p=[0x%x, 0x%x, 0x%x] ctx=0x%llx",
             req.type, req.cmd_id, req.cmd_id, plen, p0, p1, p2,
             static_cast<unsigned long long>(req.context));

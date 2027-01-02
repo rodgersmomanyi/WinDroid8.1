@@ -3827,6 +3827,39 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     if (std::strcmp(name, "NtFlushBuffersFile") == 0) {
         return call_nt64(name, {expand_handle(arg32(r, sp, 0)), narrow_iosb(arg32(r, sp, 1))});
     }
+    if (std::strcmp(name, "NtFlushVirtualMemory") == 0) {
+        const u32 h = arg32(r, sp, 0);
+        const u32 base_ptr = arg32(r, sp, 1);
+        const u32 size_ptr = arg32(r, sp, 2);
+        const u32 iosb_ptr = arg32(r, sp, 3);
+        if (!is_writable_mem32(base_ptr, 4) || !is_writable_mem32(size_ptr, 4)) return st::ACCESS_VIOLATION;
+        u64 base = read_u32(base_ptr);
+        u64 size = read_u32(size_ptr);
+        u64 iosb64[2] = {};
+        const NTSTATUS s = call_nt64("NtFlushVirtualMemory", {
+            expand_handle(h),
+            reinterpret_cast<u64>(&base),
+            reinterpret_cast<u64>(&size),
+            iosb_ptr ? reinterpret_cast<u64>(iosb64) : 0,
+        });
+        if (nt_success(s)) {
+            write_u32(base_ptr, static_cast<u32>(base));
+            write_u32(size_ptr, static_cast<u32>(size));
+        }
+        if (iosb_ptr && is_writable_mem32(iosb_ptr, 8)) {
+            write_u32(iosb_ptr + 0, static_cast<u32>(iosb64[0]));
+            write_u32(iosb_ptr + 4, static_cast<u32>(iosb64[1]));
+        }
+        return s;
+    }
+    if (std::strcmp(name, "NtAllocateUuids") == 0) {
+        return call_nt64("NtAllocateUuids", {
+            arg32(r, sp, 0),
+            arg32(r, sp, 1),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+        });
+    }
     if (std::strcmp(name, "NtFlushBuffersFileEx") == 0) {
         return call_nt64(name, {
             expand_handle(arg32(r, sp, 0)),
@@ -4123,10 +4156,31 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         std::strcmp(name, "NtDeleteWnfStateName") == 0 ||
         std::strcmp(name, "NtDeleteWnfStateData") == 0 ||
         std::strcmp(name, "NtUpdateWnfStateData") == 0) {
-        return call_nt64(name, {
-            arg32(r, sp, 0), arg32(r, sp, 1), arg32(r, sp, 2),
-            arg32(r, sp, 3), arg32(r, sp, 4), arg32(r, sp, 5), arg32(r, sp, 6),
-        });
+        const u32 a0 = arg32(r, sp, 0), a1 = arg32(r, sp, 1), a2 = arg32(r, sp, 2),
+                  a3 = arg32(r, sp, 3), a4 = arg32(r, sp, 4), a5 = arg32(r, sp, 5), a6 = arg32(r, sp, 6);
+        const NTSTATUS s = call_nt64(name, {a0, a1, a2, a3, a4, a5, a6});
+        const bool is_q = std::strcmp(name, "NtQueryWnfStateData") == 0;
+        const bool is_sub = std::strcmp(name, "NtSubscribeWnfStateChange") == 0;
+        if ((is_q || is_sub) && a0 && is_valid_mem32(a0, 8)) {
+            u64 state_id = 0;
+            std::memcpy(&state_id, reinterpret_cast<const void*>(static_cast<uintptr_t>(a0)), 8);
+            static std::mutex s_wnf_mu;
+            static std::unordered_set<u64> s_wnf_seen;
+            bool should_log = false;
+            {
+                std::lock_guard<std::mutex> lk(s_wnf_mu);
+                if (s_wnf_seen.size() < 32 && s_wnf_seen.insert(state_id ^ (is_q ? 1ull : 0ull)).second) {
+                    should_log = true;
+                }
+            }
+            if (should_log) {
+                const u32 stamp = (is_q && a3 && is_valid_mem32(a3, 4)) ? read_u32(a3) : 0;
+                const u32 len = (is_q && a5 && is_valid_mem32(a5, 4)) ? read_u32(a5) : 0;
+                PN_INFO("[wp81-wnf] %s state=0x%016llx -> 0x%08x (stamp=%u len=%u)",
+                        is_q ? "Q" : "Sub", static_cast<unsigned long long>(state_id), s, stamp, len);
+            }
+        }
+        return s;
     }
     if (std::strcmp(name, "NtRaiseHardError") == 0) {
         const u32 status_code = arg32(r, sp, 0);

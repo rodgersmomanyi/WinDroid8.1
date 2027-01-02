@@ -590,6 +590,7 @@ void seed_wp81_profiles(const std::string& root_dir) {
         "/Data/ProgramData/Microsoft/Windows/WER",
         "/Data/Programs/WindowsApps/Deleted",
         "/Data/SharedData/Notifications",
+        "/Data/SharedData/input/neutral",
         "/Data/SharedData/Store",
         "/Data/SharedData/TileLayoutRestore",
         "/Data/DA0",
@@ -1957,6 +1958,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
             }
         };
         set_dword(u"\\REGISTRY\\MACHINE\\SYSTEM\\WatchdogTimers", u"EmAckTimout", 0x7530);
+        set_dword(u"\\REGISTRY\\MACHINE\\SYSTEM\\WatchdogTimers", u"EmEnableWatchdog", 0x0);
         set_dword(u"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ActivateTimeout", u"", 0x9c40);
         set_dword(u"\\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001\\Services\\CoreUI\\Navigation\\Timeouts", u"FirstPartyAnimation", 0x7530);
         set_dword(u"\\REGISTRY\\MACHINE\\SYSTEM\\ResourceManager", u"RebootOnLowCommit", 0x0);
@@ -2026,7 +2028,14 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
         }
         if (started_mobileui && !started_starthost) {
             ++ticks_since_mobileui;
-            if (ticks_since_mobileui >= 12) {
+            if (ticks_since_mobileui == 8 || ticks_since_mobileui == 40) {
+                const u32 one = 1u;
+                publish_wnf(0x41C61D22A3BC5075ull, &one, sizeof(one));  // WNF_OS_CRITICAL_BOOT_SERVICES_READY
+                publish_wnf(0x0C900B29A3BC0875ull, &one, sizeof(one));  // WNF_DEVM_PROVISIONING_COMPLETE
+                publish_wnf(0x418A063EA3BD4875ull, &one, sizeof(one));  // WNF_SHL_OOBE_PROCESS_COMPLETE
+                PN_INFO("[wp81-boot] published WP8.1 shell boot WNF gates (tick=%d)", ticks_since_mobileui);
+            }
+            if (ticks_since_mobileui >= 240) {
                 started_starthost = true;
                 push_line("LAUNCHING STARTHOST.EXE", "PROGRAMS\\START\\STARTHOST.EXE");
                 int sp = 0;

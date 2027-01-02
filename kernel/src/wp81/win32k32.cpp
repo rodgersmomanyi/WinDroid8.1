@@ -535,6 +535,11 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
             if (!is_writable32(r[2], 8u)) return st::ACCESS_VIOLATION;
             const u64 fid = s.dcomp_frame_id.fetch_add(1, std::memory_order_relaxed);
             write_u64(r[2], fid);
+            static std::atomic<u32> s_bf_logs{0};
+            if (s_bf_logs.fetch_add(1, std::memory_order_relaxed) < 5u) {
+                PN_INFO("[wp81-w32k] NtDCompositionBeginFrame(conn=0x%08x) -> fid=%llu",
+                        r[0], static_cast<unsigned long long>(fid));
+            }
             return st::SUCCESS;
         }
         case 0x101cu: {  // NtDCompositionCommitChannel(hChannel, pBatchIdOut_opt, pOutEnqueued_u8, bWait) -> NTSTATUS
@@ -548,7 +553,14 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
             }
             return st::SUCCESS;
         }
-        case 0x101du:  // NtDCompositionConfirmFrame
+        case 0x101du: { // NtDCompositionConfirmFrame
+            handled = true;
+            static std::atomic<u32> s_cf_logs{0};
+            if (s_cf_logs.fetch_add(1, std::memory_order_relaxed) < 5u) {
+                PN_INFO("[wp81-w32k] NtDCompositionConfirmFrame(conn=0x%08x)", r[0]);
+            }
+            return st::SUCCESS;
+        }
         case 0x1027u:  // NtDCompositionDiscardFrame
         case 0x102au:  // NtDCompositionEnableMMCSS
         case 0x1039u: { // NtDCompositionRetireFrame
