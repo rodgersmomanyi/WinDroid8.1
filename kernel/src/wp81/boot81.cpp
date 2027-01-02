@@ -460,11 +460,54 @@ void copy_file_if_missing(const std::string& src, const std::string& dst) {
     ::close(in);
 }
 
+void cleanup_shadow_system32(const std::string& root_dir) {
+    const std::string bases[] = {root_dir, root_dir + "/c"};
+    for (const std::string& base : bases) {
+        struct stat st_lower{}, st_upper{};
+        const std::string lower_s32 = base + "/Windows/system32";
+        const std::string upper_s32 = base + "/Windows/System32";
+        if (::stat(lower_s32.c_str(), &st_lower) == 0 && ::stat(upper_s32.c_str(), &st_upper) == 0 &&
+            st_lower.st_ino != st_upper.st_ino) {
+            const char* rels[] = {
+                "/Windows/System32/Config/SystemProfile/AppData/Local",
+                "/Windows/System32/Config/SystemProfile/AppData",
+                "/Windows/System32/Config/SystemProfile",
+                "/Windows/System32/Config",
+                "/Windows/System32",
+            };
+            for (const char* rel : rels) {
+                const std::string p = base + rel;
+                ::rmdir(p.c_str());
+            }
+        }
+        const std::string lower_cfg = lower_s32 + "/config";
+        const std::string upper_cfg = lower_s32 + "/Config";
+        if (::stat(lower_cfg.c_str(), &st_lower) == 0 && ::stat(upper_cfg.c_str(), &st_upper) == 0 &&
+            st_lower.st_ino != st_upper.st_ino) {
+            const char* rels[] = {
+                "/Windows/system32/Config/SystemProfile/AppData/Local",
+                "/Windows/system32/Config/SystemProfile/AppData",
+                "/Windows/system32/Config/SystemProfile",
+                "/Windows/system32/Config",
+            };
+            for (const char* rel : rels) {
+                const std::string p = base + rel;
+                ::rmdir(p.c_str());
+            }
+        }
+    }
+}
+
 void seed_wp81_profiles(const std::string& root_dir) {
     ResolvedPath def_rp{};
     if (!nt_success(resolve_nt_path(u"\\??\\C:\\Windows\\System32\\config\\DEFAULT", def_rp)) || !def_rp.exists) {
         PN_INFO("[wp81-boot] DEFAULT hive not found for profile seeding");
         return;
+    }
+    const auto slash = def_rp.host.find_last_of('/');
+    if (slash != std::string::npos) {
+        const std::string cfg_dir = def_rp.host.substr(0, slash);
+        mkdirs_p(cfg_dir + "/SystemProfile/AppData/Local");
     }
     ResolvedPath c_rp{};
     std::string c_root = (nt_success(resolve_nt_path(u"\\??\\C:\\", c_rp)) && !c_rp.host.empty())
@@ -480,8 +523,6 @@ void seed_wp81_profiles(const std::string& root_dir) {
         "/Data/ProgramData",
         "/Data/DA0",
         "/Data/SystemData/Temp",
-        "/Windows/System32/Config/SystemProfile",
-        "/Windows/System32/Config/SystemProfile/AppData/Local",
         "/Users/Default",
         "/ProgramData",
         "/EFIESP",
@@ -1561,6 +1602,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
 
     // CRITICAL: initialize the local shared session and fork the zygote BEFORE starting
     // BootDisplay or any background threads!
+    cleanup_shadow_system32(root_dir);
     if (!kernel_args.empty()) spawn_init(kernel_args);
     init_pocketnt_for_wp81(root_dir, 0, 0, !kernel_args.empty());
 
