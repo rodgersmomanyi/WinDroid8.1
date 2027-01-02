@@ -334,6 +334,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         if (nt_success(s)) {
             write_u32(base_ptr, static_cast<u32>(base));
             write_u32(size_ptr, static_cast<u32>(size));
+            if (h == 0 || h == 0xFFFFFFFFu) invalidate_jit_cache();
         }
         return s;
     }
@@ -362,6 +363,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
                     write_u32(base_ptr, static_cast<u32>(base));
                     write_u32(size_ptr, static_cast<u32>(size));
                     if (old_ptr && is_writable_mem32(old_ptr, 4)) write_u32(old_ptr, old32);
+                    if ((new_prot & 0xF0u) != 0 && (h == 0 || h == 0xFFFFFFFFu)) invalidate_jit_cache();
                 }
                 return s;
             }
@@ -372,6 +374,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             write_u32(base_ptr, static_cast<u32>(base));
             write_u32(size_ptr, static_cast<u32>(size));
             if (old_ptr && is_writable_mem32(old_ptr, 4)) write_u32(old_ptr, old_prot);
+            if ((new_prot & 0xF0u) != 0 && (h == 0 || h == 0xFFFFFFFFu)) invalidate_jit_cache();
         }
         return s;
     }
@@ -490,8 +493,12 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         return st::INVALID_INFO_CLASS;
     }
 
-    if (std::strcmp(name, "NtFlushInstructionCache") == 0 ||
-        std::strcmp(name, "NtFlushProcessWriteBuffers") == 0 ||
+    if (std::strcmp(name, "NtFlushInstructionCache") == 0) {
+        invalidate_jit_cache();
+        return st::SUCCESS;
+    }
+
+    if (std::strcmp(name, "NtFlushProcessWriteBuffers") == 0 ||
         std::strcmp(name, "NtLockVirtualMemory") == 0 ||
         std::strcmp(name, "NtUnlockVirtualMemory") == 0 ||
         std::strcmp(name, "NtSetInformationVirtualMemory") == 0 ||
@@ -503,8 +510,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         std::strcmp(name, "NtOpenObjectAuditAlarm") == 0 ||
         std::strcmp(name, "NtDeleteObjectAuditAlarm") == 0 ||
         std::strcmp(name, "NtPrivilegeObjectAuditAlarm") == 0 ||
-        std::strcmp(name, "NtPrivilegedServiceAuditAlarm") == 0 ||
-        std::strcmp(name, "NtTraceEvent") == 0) {
+        std::strcmp(name, "NtPrivilegedServiceAuditAlarm") == 0) {
         if (std::strcmp(name, "NtInitializeRegistry") == 0) {
             static std::atomic<bool> s_reported{false};
             if (!s_reported.exchange(true)) {
@@ -576,9 +582,22 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         return st::SUCCESS;
     }
     if (std::strcmp(name, "NtTraceControl") == 0) {
-        const u32 ret_len = arg32(r, sp, 5);
-        if (ret_len && is_writable_mem32(ret_len, 4)) write_u32(ret_len, 0);
-        return st::SUCCESS;
+        return call_nt64("NtTraceControl", {
+            arg32(r, sp, 0) | 0x80000000u,
+            arg32(r, sp, 1),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+            arg32(r, sp, 5),
+        });
+    }
+    if (std::strcmp(name, "NtTraceEvent") == 0) {
+        return call_nt64("NtTraceEvent", {
+            arg32(r, sp, 0),
+            arg32(r, sp, 1),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+        });
     }
     if (std::strcmp(name, "NtApphelpCacheControl") == 0) {
         return st::SUCCESS;
@@ -1834,6 +1853,9 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         });
         if (base_ptr && is_writable_mem32(base_ptr, 4)) write_u32(base_ptr, static_cast<u32>(*base64));
         if (view_ptr && is_writable_mem32(view_ptr, 4)) write_u32(view_ptr, static_cast<u32>(*view64));
+        if (nt_success(s) && (arg32(r, sp, 1) == 0 || arg32(r, sp, 1) == 0xFFFFFFFFu)) {
+            invalidate_jit_cache();
+        }
         if (nt_success(s) && *base64 > 0 && *base64 < kWp81MaxUserAddress) {
             auto obj = handles().get(expand_handle(arg32(r, sp, 0)));
             if (obj && obj->type == ObjType::Section) {
@@ -1867,7 +1889,10 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     }
     if (std::strcmp(name, "NtUnmapViewOfSection") == 0 ||
         std::strcmp(name, "NtUnmapViewOfSectionEx") == 0) {
-        return call_nt64("NtUnmapViewOfSection", {expand_handle(arg32(r, sp, 0)), arg32(r, sp, 1)});
+        const u32 proc_h = arg32(r, sp, 0);
+        const NTSTATUS s = call_nt64("NtUnmapViewOfSection", {expand_handle(proc_h), arg32(r, sp, 1)});
+        if (nt_success(s) && (proc_h == 0 || proc_h == 0xFFFFFFFFu)) invalidate_jit_cache();
+        return s;
     }
     if (std::strcmp(name, "NtQuerySection") == 0) {
         const u64 h = expand_handle(arg32(r, sp, 0));

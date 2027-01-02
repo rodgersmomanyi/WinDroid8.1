@@ -50,15 +50,22 @@ NTSTATUS count(PdcClient& p, bool more) {
 }  // namespace
 
 bool pdc_accepts(const u8* m, size_t size, u32& kind) {
-    if (size != kPdcMessage || get<u32>(m, kWhat) != Connect) return false;
+    if (size < 0x38 || size > kPdcMessage || get<u32>(m, kWhat) != Connect) {
+        PN_INFO("[port] pdc_accepts refused: size=0x%zx what=%u", size, size >= 0x2C ? get<u32>(m, kWhat) : 0xFFFFFFFFu);
+        return false;
+    }
     kind = get<u32>(m, kClientKind);
     const u32 client = get<u32>(m, kClient);
     PN_TRACE("    power coordinator: client %x, kind %u", client, kind);
-    return client < kClients && kind < kKinds;
+    if (client >= kClients || kind >= kKinds) {
+        PN_INFO("[port] pdc_accepts out-of-range: size=0x%zx client=0x%x kind=%u", size, client, kind);
+        return false;
+    }
+    return true;
 }
 
 bool pdc_answer(PdcClient& p, u8* m, size_t size) {
-    if (size != kPdcMessage) return false;
+    if (size < 0x38 || size > kPdcMessage) return false;
     const u32 what = get<u32>(m, kWhat);
     auto held = [&](u64 n) { return std::find(p.activations.begin(), p.activations.end(), n); };
     switch (p.kind) {
@@ -70,19 +77,19 @@ bool pdc_answer(PdcClient& p, u8* m, size_t size) {
             if (what != (p.kind == Task ? TaskReference : ProfileReference)) break;
             return set<u32>(m, kStatus, count(p, get<u8>(m, kArgument))), true;
         case ActivatorV2:
-            if (what == Activate) {
+            if (what == Activate && size >= 0x40) {
                 const u64 n = p.activations.empty() ? 1 : p.activations.back() + 1;
                 p.activations.push_back(n);
                 set<u32>(m, kStatus, st::SUCCESS);
                 set<u32>(m, kReason, 0);
                 return set<u64>(m, kActivation, n), true;
             }
-            if (what == Renew) {
+            if (what == Renew && size >= 0x48) {
                 const bool known = held(get<u64>(m, kRenewed)) != p.activations.end();
                 set<u32>(m, kStatus, known ? st::SUCCESS : st::INVALID_PARAMETER);
                 return set<u32>(m, kReason, !known), true;
             }
-            if (what == Deactivate) {
+            if (what == Deactivate && size >= 0x40) {
                 auto it = held(get<u64>(m, kActivation));
                 const bool known = it != p.activations.end();
                 if (known) p.activations.erase(it);

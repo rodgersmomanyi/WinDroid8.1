@@ -30,6 +30,7 @@ constexpr size_t kWp81CodeCache = 64u << 20;
 Dynarmic::ExclusiveMonitor g_exclusive_monitor{64};
 std::atomic<u32> g_next_cpu_id{0};
 std::atomic<bool> g_stop_requested{false};
+std::atomic<u64> g_jit_cache_gen{1};
 
 struct Cp15Wp81 final : jit::Coprocessor {
     using CR = jit::CoprocReg;
@@ -286,6 +287,8 @@ u32 ensure_cb_trampoline() {
 
 }  // namespace
 
+void invalidate_jit_cache() { g_jit_cache_gen.fetch_add(1, std::memory_order_release); }
+u64 jit_cache_generation() { return g_jit_cache_gen.load(std::memory_order_acquire); }
 void request_stop() { g_stop_requested.store(true, std::memory_order_relaxed); }
 void clear_stop() { g_stop_requested.store(false, std::memory_order_relaxed); }
 bool stop_requested() { return g_stop_requested.load(std::memory_order_relaxed); }
@@ -321,7 +324,13 @@ u32 call_arm32_callback(Arm32State& st, u32 fn_addr, u32 a0, u32 a1, u32 a2, u32
     mem->faulted = false;
 
     u32 ret = 0u;
+    u64 local_cache_gen = g_jit_cache_gen.load(std::memory_order_acquire);
     while (!st.terminated && !mem->faulted && !stop_requested()) {
+        const u64 cur_gen = g_jit_cache_gen.load(std::memory_order_acquire);
+        if (cur_gen != local_cache_gen) {
+            cpu->ClearCache();
+            local_cache_gen = cur_gen;
+        }
         mem->svc_pending = false;
         mem->udf_syscall = false;
         set_last_guest_pc(cpu->Regs()[15]);
@@ -430,7 +439,13 @@ int run_arm32_loop(Arm32State& st, u64 max_syscalls) {
     cpu.SetFpscr(st.fpscr);
     cpu.ClearExclusiveState();
 
+    u64 local_cache_gen = g_jit_cache_gen.load(std::memory_order_acquire);
     while (!st.terminated && !mem.faulted && !stop_requested()) {
+        const u64 cur_gen = g_jit_cache_gen.load(std::memory_order_acquire);
+        if (cur_gen != local_cache_gen) {
+            cpu.ClearCache();
+            local_cache_gen = cur_gen;
+        }
         mem.svc_pending = false;
         mem.udf_syscall = false;
         set_last_guest_pc(cpu.Regs()[15]);

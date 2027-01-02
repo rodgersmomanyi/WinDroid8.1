@@ -136,7 +136,24 @@ void put_name(UnicodeString& to, const std::u16string& s) {
     if (to.MaximumLength >= n + 2) gp<u16>(to.Buffer)[s.size()] = 0;
     to.Length = static_cast<u16>(n);
 }
-void describe(const TraceSession& t, LoggerInfo& w) {
+std::u16string read_ustr32(u64 at) {
+    const u16 len = *gp<u16>(at);
+    const u32 buf = *gp<u32>(at + 4);
+    if (!len || !buf) return {};
+    std::u16string s(len / 2, 0);
+    std::memcpy(s.data(), gp<void>(buf), s.size() * 2);
+    return s;
+}
+void put_name32(u64 at, const std::u16string& s) {
+    const u16 max_len = *gp<u16>(at + 2);
+    const u32 buf = *gp<u32>(at + 4);
+    const size_t n = s.size() * 2;
+    if (!buf || max_len < n) return;
+    std::memcpy(gp<void>(buf), s.data(), n);
+    if (max_len >= n + 2) gp<u16>(buf)[s.size()] = 0;
+    *gp<u16>(at) = static_cast<u16>(n);
+}
+void describe(const TraceSession& t, LoggerInfo& w, bool wow, u64 out_base) {
     w.session = t.id;
     w.guid = t.guid;
     w.clock = t.clock;
@@ -145,8 +162,13 @@ void describe(const TraceSession& t, LoggerInfo& w) {
     w.buffers = w.free_buffers = t.least;
     w.events_lost = t.lost, w.buffers_written = t.written;
     w.log_buffers_lost = w.real_time_lost = 0;
-    put_name(w.name, str(t.name));
-    put_name(w.file, str(t.file));
+    if (wow) {
+        put_name32(out_base + offsetof(LoggerInfo, name), str(t.name));
+        put_name32(out_base + offsetof(LoggerInfo, file), str(t.file));
+    } else {
+        put_name(w.name, str(t.name));
+        put_name(w.file, str(t.file));
+    }
 }
 
 // ---- for debugging: POCKETNT_ETW=GUID,... has these providers write everything, into the log ---------------------------
@@ -409,11 +431,12 @@ NTSTATUS send_block(u64 in, u32 in_len, u64 out, u32 out_len, u32& done) {
 
 // ---- sessions ------------------------------------------------------------------------------
 
-NTSTATUS control_session(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u32& done) {
+NTSTATUS control_session(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u32& done, bool wow) {
     if (!in || !out || in_len < kInfoSize || out_len < kInfoSize) return st::BUFFER_TOO_SMALL;
     if (out != in) std::memmove(gp<void>(out), gp<void>(in), kInfoSize);
     LoggerInfo& w = *gp<LoggerInfo>(out);
-    const std::u16string name = read_ustr(in + offsetof(LoggerInfo, name)), file = read_ustr(in + offsetof(LoggerInfo, file));
+    const std::u16string name = wow ? read_ustr32(in + offsetof(LoggerInfo, name)) : read_ustr(in + offsetof(LoggerInfo, name));
+    const std::u16string file = wow ? read_ustr32(in + offsetof(LoggerInfo, file)) : read_ustr(in + offsetof(LoggerInfo, file));
     Shared& sh = tracing();
     bool self = false;
     done = kInfoSize;
@@ -445,7 +468,7 @@ NTSTATUS control_session(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u32
             if (w.mode) t->mode = w.mode;
             if (!file.empty()) t->file = sstr(file);
         }
-        describe(*t, w);
+        describe(*t, w, wow, out);
         if (code == 2) {
             PN_INFO("[trace] session %u '%s' ends", t->id, narrow(str(t->name)).c_str());
             const svector<Enabled> had = std::move(t->enabled);
@@ -586,6 +609,7 @@ struct Connection {
     std::shared_ptr<Event> disconnected, data;
     std::mutex mu;        // while the thread writes to the program's memory,
     bool closed = false;  // which it must not when this is set
+    bool wow = false;
     u64 sequence = 0;
 };
 
@@ -593,8 +617,9 @@ struct Connection {
 u64 room_for(Connection& c, u32 size) {
     const u32 pages = (size + kUnit - 1) / kUnit;
     if (c.at.space && c.at.bitmap) {
-        const u32 bits = std::min(*gp<u32>(c.at.bitmap), c.at.space_size / kUnit);
-        u32* words = gp<u32>(*gp<u64>(c.at.bitmap + 8));
+        const u32 bits = c.wow ? (c.at.space_size / kUnit)
+                               : std::min(*gp<u32>(c.at.bitmap), c.at.space_size / kUnit);
+        u32* words = c.wow ? gp<u32>(c.at.bitmap) : gp<u32>(*gp<u64>(c.at.bitmap + 8));
         // Only this thread sets bits; the program clears them.
         for (u32 first = 0, run = 0, bit = 0; bit < bits; ++bit) {
             if (__atomic_load_n(&words[bit / 32], __ATOMIC_ACQUIRE) >> bit % 32 & 1) {
@@ -607,7 +632,9 @@ u64 room_for(Connection& c, u32 size) {
         }
     }
     u64 base = 0, bytes = static_cast<u64>(pages) * kUnit;
-    return nt_success(AddressSpace::get().allocate(base, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)) ? base : 0;
+    VmPlacement where;
+    if (c.wow) where.zero_bits = 1;
+    return nt_success(AddressSpace::get().allocate(base, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE, where)) ? base : 0;
 }
 
 // Hands a buffer to the program. It gives events out only up to the last flush marker.
@@ -626,14 +653,27 @@ bool hand_over(Connection& c, const std::vector<u8>& events, u16 flag) {
     h.flag = flag;
     std::memcpy(gp<void>(at), &h, sizeof h);
     if (!events.empty()) std::memcpy(gp<void>(at + sizeof h), events.data(), events.size());
-    u64* head = gp<u64>(c.at.list);
-    u64 before = __atomic_load_n(head, __ATOMIC_ACQUIRE);
-    do gp<BufferHeader>(at)->next = before;
-    while (!__atomic_compare_exchange_n(head, &before, at + offsetof(BufferHeader, next), true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
-    if (c.at.count) __atomic_fetch_add(gp<u32>(c.at.count), 1, __ATOMIC_ACQ_REL);
-    if (!before) {  // 1: the program is at the list, and looks again
-        std::lock_guard lk(wait_mutex());
-        c.data->set(true);
+    if (c.wow) {
+        u32* head = gp<u32>(c.at.list);
+        u32 before = __atomic_load_n(head, __ATOMIC_ACQUIRE);
+        const u32 node = static_cast<u32>(at + offsetof(BufferHeader, next));
+        do gp<BufferHeader>(at)->next = before;
+        while (!__atomic_compare_exchange_n(head, &before, node, true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+        if (c.at.count) __atomic_fetch_add(gp<u32>(c.at.count), 1, __ATOMIC_ACQ_REL);
+        if (!before) {
+            std::lock_guard lk(wait_mutex());
+            c.data->set(true);
+        }
+    } else {
+        u64* head = gp<u64>(c.at.list);
+        u64 before = __atomic_load_n(head, __ATOMIC_ACQUIRE);
+        do gp<BufferHeader>(at)->next = before;
+        while (!__atomic_compare_exchange_n(head, &before, at + offsetof(BufferHeader, next), true, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE));
+        if (c.at.count) __atomic_fetch_add(gp<u32>(c.at.count), 1, __ATOMIC_ACQ_REL);
+        if (!before) {  // 1: the program is at the list, and looks again
+            std::lock_guard lk(wait_mutex());
+            c.data->set(true);
+        }
     }
     return true;
 }
@@ -695,10 +735,11 @@ struct Consumer : Object {
     const std::shared_ptr<Connection> connection;
 };
 
-NTSTATUS connect(u64 in, u32 in_len, u64 out, u32 out_len, u32& done) {
+NTSTATUS connect(u64 in, u32 in_len, u64 out, u32 out_len, u32& done, bool wow) {
     if (!in || !out || in_len < sizeof(Connect) || out_len < sizeof(Connect)) return st::BUFFER_TOO_SMALL;
     auto c = std::make_shared<Connection>();
     c->at = *gp<Connect>(in);
+    c->wow = wow;
     NTSTATUS s;
     if (!(c->disconnected = ref_as<Event>(c->at.disconnected, ObjType::Event, s))) return s;
     if (!(c->data = ref_as<Event>(c->at.data, ObjType::Event, s))) return s;
@@ -755,14 +796,10 @@ bool may_control() {
 
 // `wow`: the caller is a 32-bit program. Its records are those of a 64-bit one but for what a reader hands over.
 NTSTATUS trace_control(u32 code, u64 in, u32 in_len, u64 out, u32 out_len, u32& done, bool wow) {
-    if (wow && code == 0xB) {
-        PN_INFO("[trace] a 32-bit program wants to read a session: its lists are not supported");
-        return st::NOT_SUPPORTED;
-    }
     switch (code) {
         case 1: case 2: case 3: case 4: case 5:  // start, stop, query, update, flush
-            return may_control() ? control_session(code, in, in_len, out, out_len, done) : st::ACCESS_DENIED;
-        case 0xB: return may_control() ? connect(in, in_len, out, out_len, done) : st::ACCESS_DENIED;
+            return may_control() ? control_session(code, in, in_len, out, out_len, done, wow) : st::ACCESS_DENIED;
+        case 0xB: return may_control() ? connect(in, in_len, out, out_len, done, wow) : st::ACCESS_DENIED;
         case 0xC: {  // a new activity id
             if (!out || out_len < 16) return st::BUFFER_TOO_SMALL;
             static std::atomic<u32> n{0};
@@ -809,7 +846,7 @@ NTSYS(NtTraceControl) {
 
 // NtTraceEvent(handle or GUID*, kind of header, size, fields)
 NTSYS(NtTraceEvent) {
-    constexpr u32 kKind = 0xFF00, kEvent = 0x300, kEventWithGuid = 0x700, kFields = 0x78;
+    constexpr u32 kKind = 0xFF00, kEvent = 0x300, kEventWithGuid = 0x700, kFields = 0x70;
     const u32 kind = c.arg32(1) & kKind;
     if ((kind == kEvent || kind == kEventWithGuid) && c.arg32(2) >= kFields && c.arg(3)) {
         if (!c.arg(0)) return st::INVALID_HANDLE;
