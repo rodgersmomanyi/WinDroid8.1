@@ -1386,38 +1386,77 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         const u32 h_ptr = arg32(r, sp, 0);
         const u32 access = arg32(r, sp, 1);
         const u32 oa32_addr = arg32(r, sp, 2);
+        const u32 iosb32_addr = arg32(r, sp, 3);
+        const u32 share = arg32(r, sp, 4);
+        const u32 opts = arg32(r, sp, 5);
         auto* h64 = scratch.alloc<u64>(1);
         if (!h64) return st::NO_MEMORY;
         NTSTATUS s = call_nt64("NtOpenFile", {
             reinterpret_cast<u64>(h64),
             access,
             widen_oa(oa32_addr),
-            narrow_iosb(arg32(r, sp, 3)),
-            arg32(r, sp, 4),
-            arg32(r, sp, 5),
+            narrow_iosb(iosb32_addr),
+            share,
+            opts,
         });
         if (s == 0xC0000034u && (access & 0x01000000u) != 0u) {
-            static std::atomic<u32> s_open_miss_logs{0};
-            if (s_open_miss_logs.fetch_add(1, std::memory_order_relaxed) < 15u) {
-                std::string path;
-                if (oa32_addr && is_valid_mem32(oa32_addr, sizeof(ObjectAttributes32))) {
-                    ObjectAttributes32 a32{};
-                    std::memcpy(&a32, reinterpret_cast<const void*>(static_cast<uintptr_t>(oa32_addr)), sizeof(a32));
-                    if (a32.ObjectName && is_valid_mem32(a32.ObjectName, sizeof(UnicodeString32))) {
-                        UnicodeString32 u32s{};
-                        std::memcpy(&u32s, reinterpret_cast<const void*>(static_cast<uintptr_t>(a32.ObjectName)), sizeof(u32s));
-                        const u32 nchars = u32s.Length / 2u;
-                        if (u32s.Buffer && nchars > 0u && nchars < 512u && is_valid_mem32(u32s.Buffer, nchars * 2u)) {
-                            const auto* wbuf = reinterpret_cast<const u16*>(static_cast<uintptr_t>(u32s.Buffer));
-                            path.reserve(nchars);
-                            for (u32 i = 0; i < nchars; ++i) {
-                                const u16 ch = wbuf[i];
-                                path.push_back((ch >= 0x20u && ch < 0x7Fu) ? static_cast<char>(ch) : '?');
-                            }
+            std::u16string u16path;
+            std::string path;
+            bool root_zero = false;
+            if (oa32_addr && is_valid_mem32(oa32_addr, sizeof(ObjectAttributes32))) {
+                ObjectAttributes32 a32{};
+                std::memcpy(&a32, reinterpret_cast<const void*>(static_cast<uintptr_t>(oa32_addr)), sizeof(a32));
+                root_zero = (a32.RootDirectory == 0u);
+                if (a32.ObjectName && is_valid_mem32(a32.ObjectName, sizeof(UnicodeString32))) {
+                    UnicodeString32 u32s{};
+                    std::memcpy(&u32s, reinterpret_cast<const void*>(static_cast<uintptr_t>(a32.ObjectName)), sizeof(u32s));
+                    const u32 nchars = u32s.Length / 2u;
+                    if (u32s.Buffer && nchars > 0u && nchars < 512u && is_valid_mem32(u32s.Buffer, nchars * 2u)) {
+                        const auto* wbuf = reinterpret_cast<const u16*>(static_cast<uintptr_t>(u32s.Buffer));
+                        u16path.reserve(nchars);
+                        path.reserve(nchars);
+                        for (u32 i = 0; i < nchars; ++i) {
+                            const u16 ch = wbuf[i];
+                            u16path.push_back(static_cast<char16_t>(ch));
+                            path.push_back((ch >= 0x20u && ch < 0x7Fu) ? static_cast<char>(ch) : '?');
                         }
                     }
                 }
-                PN_INFO("[wp81-open-miss] NtOpenFile(access=0x%08x path=\"%s\") -> 0xc0000034", access, path.c_str());
+            }
+            if (root_zero && !u16path.empty()) {
+                std::string low;
+                low.reserve(path.size());
+                for (char ch : path) low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+                const bool is_data = (low.size() > 12 && low.compare(0, 12, "\\??\\c:\\data\\") == 0);
+                const bool is_pdata = (low.size() > 19 && low.compare(0, 19, "\\??\\c:\\programdata\\") == 0);
+                if ((is_data || is_pdata) && low.find("..") == std::string::npos) {
+                    std::u16string rel = u16path.substr(6);  // strip "\??\C:"
+                    while (rel.size() > 1 && rel.back() == u'\\') rel.pop_back();
+                    const auto slash = rel.find_last_of(u'\\');
+                    const std::u16string leaf = (slash == std::u16string::npos) ? rel : rel.substr(slash + 1);
+                    if (!leaf.empty() && leaf.find(u'.') == std::u16string::npos) {
+                        pn::make_folder_on_c(rel);
+                        s = call_nt64("NtOpenFile", {
+                            reinterpret_cast<u64>(h64),
+                            access,
+                            widen_oa(oa32_addr),
+                            narrow_iosb(iosb32_addr),
+                            share,
+                            opts,
+                        });
+                        static std::atomic<u32> s_autocreate_logs{0};
+                        if (s_autocreate_logs.fetch_add(1, std::memory_order_relaxed) < 30u) {
+                            PN_INFO("[wp81-open-autocreate] NtOpenFile(access=0x%08x path=\"%s\") -> retry=0x%08x",
+                                    access, path.c_str(), s);
+                        }
+                    }
+                }
+            }
+            if (s == 0xC0000034u) {
+                static std::atomic<u32> s_open_miss_logs{0};
+                if (s_open_miss_logs.fetch_add(1, std::memory_order_relaxed) < 15u) {
+                    PN_INFO("[wp81-open-miss] NtOpenFile(access=0x%08x path=\"%s\") -> 0xc0000034", access, path.c_str());
+                }
             }
         }
         if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));

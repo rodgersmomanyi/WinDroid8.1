@@ -555,19 +555,23 @@ void seed_wp81_profiles(const std::string& root_dir) {
         "/Data/Users/DefApps/AppData/Roaming/Microsoft/Protect",
         "/Data/Users/Public",
         "/Data/Users/Public/Documents",
+        "/Data/Users/Public/Downloads",
         "/Data/Users/Public/Pictures",
         "/Data/Users/Public/Music",
+        "/Data/Users/Public/Ringtones",
         "/Data/Users/Public/Videos",
         "/Data/Users/System",
         "/Data/Users/System/AppData",
         "/Data/Users/System/AppData/Local",
         "/Data/Users/System/AppData/Local/Temp",
+        "/Data/Users/System/AppData/Local/UpdateStagingRoot",
         "/Data/Users/System/AppData/LocalLow",
         "/Data/Users/System/AppData/Roaming/Microsoft/Crypto",
         "/Data/Users/System/AppData/Roaming/Microsoft/Protect",
         "/Data/ProgramData",
         "/Data/ProgramData/Microsoft",
         "/Data/ProgramData/Microsoft/Crypto",
+        "/Data/ProgramData/Microsoft/Crypto/PCPKSP",
         "/Data/ProgramData/Microsoft/Crypto/RSA/MachineKeys",
         "/Data/ProgramData/Microsoft/Crypto/DSS/MachineKeys",
         "/Data/ProgramData/Microsoft/Crypto/Keys",
@@ -575,10 +579,14 @@ void seed_wp81_profiles(const std::string& root_dir) {
         "/Data/ProgramData/Microsoft/Protect",
         "/Data/ProgramData/Microsoft/Vault",
         "/Data/ProgramData/Microsoft/Windows",
+        "/Data/ProgramData/Microsoft/Windows/AppRepository/Packages",
         "/Data/ProgramData/Microsoft/Windows/Start Menu/Programs/Startup",
         "/Data/ProgramData/Microsoft/Windows/Templates",
         "/Data/ProgramData/Microsoft/Windows/WER",
+        "/Data/Programs/WindowsApps/Deleted",
         "/Data/SharedData/Notifications",
+        "/Data/SharedData/Store",
+        "/Data/SharedData/TileLayoutRestore",
         "/Data/DA0",
         "/Data/SystemData/Temp",
         "/Data/SystemData/PlayReady",
@@ -1818,7 +1826,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
             push_line("COREUIREGISTRAR LIVE", "PORT: \\BASENAMEDOBJECTS\\COREUIREGISTRAR");
         }
 
-        if (!started_mobileui && (saw_coreui || (saw_epmapper && ticks_since_epmapper >= 160) || ticks_since_start >= 240)) {
+        if (!started_mobileui && (saw_coreui || (saw_epmapper && ticks_since_epmapper >= 240) || ticks_since_start >= 320)) {
             started_mobileui = true;
             ticks_since_mobileui = 0;
             push_line("LAUNCHING MOBILEUI.EXE",
