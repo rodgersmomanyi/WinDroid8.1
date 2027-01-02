@@ -700,10 +700,35 @@ static NTSTATUS create_token(Call& c, int rest) {
             i.privileges |= 1ull << luid & kAllPrivileges;
             if (*gp<u32>(privileges + 12 + 12 * k) & 2) t->enabled |= 1ull << luid & kAllPrivileges;
         }
-    if (wp81::active() && i.privileges == 0 &&
-        (t->account == Account::NetworkService || t->account == Account::LocalService)) {
-        i.privileges = kAllPrivileges;
-        t->enabled |= kDefaultEnabled;
+    if (wp81::active()) {
+        if (i.privileges == 0 &&
+            (t->account == Account::NetworkService || t->account == Account::LocalService)) {
+            i.privileges = kAllPrivileges;
+            t->enabled |= kDefaultEnabled;
+        }
+        // On Windows, Everyone (S-1-1-0) / Users (S-1-5-32-545) hold SeChangeNotifyPrivilege (23)
+        // by default, and NT AUTHORITY\SERVICE (S-1-5-6) holds SeCreateGlobalPrivilege (30) +
+        // SeIncreaseWorkingSetPrivilege (33). AccountProvSvc only writes per-account deltas to
+        // SECURITY\Policy\Accounts, so services.exe!ScCheckRequiredPrivileges rejects every custom
+        // WP8.1 service account (WPCRITICAL, WPNETWORK, DefApps, ...) with 0x511 if these built-in
+        // privileges are absent.
+        constexpr u64 kSeChangeNotify = 1ull << 23;
+        constexpr u64 kSeCreateGlobal = 1ull << 30;
+        constexpr u64 kSeIncreaseWorkingSet = 1ull << 33;
+        i.privileges |= kSeChangeNotify;
+        t->enabled |= kSeChangeNotify;
+        const Sid kServiceSid(5, {6});
+        for (const auto& g : i.groups) {
+            if (g.sid == kServiceSid) {
+                i.privileges |= kSeCreateGlobal | kSeIncreaseWorkingSet;
+                t->enabled |= kSeCreateGlobal;
+                break;
+            }
+        }
+        PN_INFO("[wp81-token] NtCreateToken user=%s acct=%d privs=0x%016llx enabled=0x%016llx",
+                i.user.text().c_str(), static_cast<int>(t->account),
+                static_cast<unsigned long long>(i.privileges),
+                static_cast<unsigned long long>(t->enabled));
     }
     if (u64 p = c.arg(rest)) Sid::read(*gp<u64>(p), i.owner);
     if (u64 p = c.arg(rest + 1)) Sid::read(*gp<u64>(p), i.primary_group);
