@@ -390,6 +390,39 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
                     return 0u;
             }
         }
+        case 0x1009u: {  // NtUserSystemParametersInfo(action, uiParam, pvParam, fWinIni) -> BOOL
+            handled = true;
+            const u32 action = r[0];
+            const u32 pv = r[2];
+            switch (action) {
+                case 0x30u:  // SPI_GETWORKAREA
+                    if (pv && is_writable32(pv, 16u)) {
+                        write_i32(pv + 0u, 0);
+                        write_i32(pv + 4u, 0);
+                        write_i32(pv + 8u, kScreenW);
+                        write_i32(pv + 12u, kScreenH);
+                    }
+                    return 1u;
+                case 0x42u:  // SPI_GETHIGHCONTRAST (32-bit HIGHCONTRASTW = 12 bytes)
+                    if (!pv || !is_writable32(pv, 12u)) return 0u;
+                    write_u32(pv + 4u, 0x7Eu);
+                    write_u32(pv + 8u, 0u);
+                    return 1u;
+                case 0x4au:  // SPI_GETFONTSMOOTHING
+                    if (pv && is_writable32(pv, 4u)) write_u32(pv, 1u);
+                    return 1u;
+                case 0x59u:  // SPI_GETDEFAULTINPUTLANG (32-bit HKL = 4 bytes)
+                    if (pv && is_writable32(pv, 4u)) write_u32(pv, 0x04090409u);
+                    return 1u;
+                default:
+                    return call_win32k64("NtUserSystemParametersInfo", {
+                        static_cast<u64>(r[0]),
+                        static_cast<u64>(r[1]),
+                        static_cast<u64>(r[2]),
+                        static_cast<u64>(r[3]),
+                    });
+            }
+        }
         case 0x100bu: {  // NtUserEnumDisplayMonitors(hdc, lprcClip, lpfnEnum, dwData) -> BOOL
             handled = true;
             if (!r[2]) return 0u;
