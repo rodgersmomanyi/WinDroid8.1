@@ -1565,9 +1565,10 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             for (char ch : p) low.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
             if (low.size() >= 11 && low.compare(low.size() - 11, 11, "userenv.dll") == 0) {
                 static std::atomic<u32> s_userenv_dumps{0};
-                if (s_userenv_dumps.fetch_add(1, std::memory_order_relaxed) < 1u) {
-                    PN_INFO("[wp81-userenv-dump] dumping last %u syscalls before %s", g_sys_ring_count, p.c_str());
-                    dump_sys_ring(512u);
+                const u32 dump_idx = s_userenv_dumps.fetch_add(1, std::memory_order_relaxed);
+                if (dump_idx == 1u || dump_idx == 2u) {
+                    PN_INFO("[wp81-userenv-dump #%u] dumping last 128 syscalls before %s", dump_idx, p.c_str());
+                    dump_sys_ring(128u);
                 }
             }
         }
@@ -1616,7 +1617,8 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             const u32 in_buf32 = static_cast<u32>(in_buf64);
             const u64 h64 = expand_handle(read_u32(in_buf32 + 0));
             const u32 what = read_u32(in_buf32 + 4);
-            const u64 sd64 = static_cast<u64>(read_u32(in_buf32 + 8));
+            const u32 sd32 = read_u32(in_buf32 + 8);
+            const u64 sd64 = sd32 ? widen_sd(sd32) : 0;
             std::memcpy(b64 + 0, &h64, 8);
             std::memcpy(b64 + 8, &what, 4);
             std::memcpy(b64 + 16, &sd64, 8);
