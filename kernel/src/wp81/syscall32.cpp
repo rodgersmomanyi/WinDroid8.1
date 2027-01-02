@@ -1376,6 +1376,12 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         if (h_ptr && is_writable_mem32(h_ptr, 4)) write_u32(h_ptr, static_cast<u32>(*h64));
         return s;
     }
+    if (std::strcmp(name, "NtAreMappedFilesTheSame") == 0) {
+        return call_nt64("NtAreMappedFilesTheSame", {
+            arg32(r, sp, 0),
+            arg32(r, sp, 1),
+        });
+    }
     if (std::strcmp(name, "NtOpenFile") == 0) {
         const u32 h_ptr = arg32(r, sp, 0);
         const u32 access = arg32(r, sp, 1);

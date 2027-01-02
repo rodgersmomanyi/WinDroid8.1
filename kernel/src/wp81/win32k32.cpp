@@ -443,7 +443,7 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
                 write_u16_str(dd + 0x044u, monitor ? u"Generic PnP Monitor" : u"Microsoft Basic Render Driver", 128u);
             }
             if (cb >= 0x148u) {
-                write_u32(dd + 0x144u, monitor ? 3u : 5u);  // ACTIVE|ATTACHED vs ATTACHED_TO_DESKTOP|PRIMARY_DEVICE
+                write_u32(dd + 0x144u, monitor ? 3u : 0x00800005u);  // ACTIVE|ATTACHED vs WDDM|ATTACHED_TO_DESKTOP|PRIMARY_DEVICE
             }
             if (cb >= 0x248u) {
                 const char16_t* id = !monitor ? u"ROOT\\DISPLAY"
@@ -858,6 +858,11 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
                 write_u32(p + 0x30, static_cast<u32>(get_field<u64>(b64, 0x48)));
                 write_u32(p + 0x34, get_field<u32>(b64, 0x50));
             }
+            static std::atomic<u32> s_ctx{0};
+            if (s_ctx.fetch_add(1, std::memory_order_relaxed) < 3u) {
+                PN_INFO("[wp81-w32k] D3DKMTCreateContext(dev=0x%08x) -> 0x%08x ctx=0x%08x",
+                        read_u32(p + 0x00), s, nt_success(s) ? read_u32(p + 0x1C) : 0u);
+            }
             return s;
         }
         case 0x105fu: {  // D3DKMTCreateDCFromMemory
@@ -1098,6 +1103,12 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
                 write_u32(p + 0x0C, get_field<u32>(b64, 0x10));
                 write_u32(p + 0x10, get_field<u32>(b64, 0x14));
             }
+            static std::atomic<u32> s_hdc_open{0};
+            if (s_hdc_open.fetch_add(1, std::memory_order_relaxed) < 5u) {
+                PN_INFO("[wp81-w32k] D3DKMTOpenAdapterFromHdc(hdc=0x%08x) -> 0x%08x adapter=0x%08x luid=0x%x",
+                        read_u32(p + 0x00), s, nt_success(s) ? read_u32(p + 0x04) : 0u,
+                        nt_success(s) ? read_u32(p + 0x08) : 0u);
+            }
             return s;
         }
         case 0x1087u: {  // D3DKMTOpenAdapterFromLuid
@@ -1317,6 +1328,11 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
                 write_u32(p + 0x20, get_field<u32>(b64, 0x30));
                 write_u32(p + 0x24, static_cast<u32>(get_field<u64>(b64, 0x38)));
                 write_u32(p + 0x28, get_field<u32>(b64, 0x40));
+            }
+            static std::atomic<u32> s_render{0};
+            if (s_render.fetch_add(1, std::memory_order_relaxed) < 3u) {
+                PN_INFO("[wp81-w32k] D3DKMTRender(ctx=0x%08x len=%u) -> 0x%08x",
+                        read_u32(p + 0x00), read_u32(p + 0x08), s);
             }
             return s;
         }
