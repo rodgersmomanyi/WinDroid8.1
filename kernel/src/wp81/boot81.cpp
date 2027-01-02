@@ -600,6 +600,7 @@ void seed_wp81_profiles(const std::string& root_dir) {
         "/ProgramData/Microsoft/Crypto/RSA/MachineKeys",
         "/ProgramData/Microsoft/Windows/Start Menu/Programs/Startup",
         "/EFIESP",
+        "/EFIESP/efi/Microsoft/Boot",
         "/DPP",
         "/MMOS",
         "/Data/SharedData/ServiceProfiles/NetworkService",
@@ -619,6 +620,41 @@ void seed_wp81_profiles(const std::string& root_dir) {
         "/Data/SharedData/ServiceProfiles/LocalService/NTUSER.DAT",
     };
     for (const char* h : hives) copy_file_if_missing(def_rp.host, c_root + h);
+    const std::string bcd_path = c_root + "/EFIESP/efi/Microsoft/Boot/BCD";
+    struct stat bcd_st{};
+    if (::stat(bcd_path.c_str(), &bcd_st) != 0) {
+        RegNode root;
+        root.name = u"BCD00000000";
+        root.loaded = true;
+        auto desc = std::make_shared<RegNode>();
+        desc->name = u"Description";
+        desc->parent = &root;
+        desc->loaded = true;
+        const std::u16string kn = u"BCD00000000";
+        std::vector<u8> kn_bytes((kn.size() + 1) * 2, 0);
+        std::memcpy(kn_bytes.data(), kn.data(), kn.size() * 2);
+        desc->values.push_back({u"KeyName", reg::REG_SZ, std::move(kn_bytes)});
+        const std::vector<u8> one = {1, 0, 0, 0};
+        desc->values.push_back({u"System", reg::REG_DWORD, one});
+        desc->values.push_back({u"TreatAsSystem", reg::REG_DWORD, one});
+        auto objs = std::make_shared<RegNode>();
+        objs->name = u"Objects";
+        objs->parent = &root;
+        objs->loaded = true;
+        root.kids.push_back(std::move(desc));
+        root.kids.push_back(std::move(objs));
+        std::vector<u8> hive;
+        {
+            RegistryLock lk;
+            hive = reg_save_hive(root);
+        }
+        int fd = ::open(bcd_path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+        if (fd >= 0) {
+            const ssize_t wr = ::write(fd, hive.data(), hive.size());
+            ::close(fd);
+            PN_INFO("[wp81-boot] seeded minimal BCD hive at %s (%zd/%zu bytes)", bcd_path.c_str(), wr, hive.size());
+        }
+    }
     PN_INFO("[wp81-boot] seeded WP8.1 profile directories and NTUSER.DAT hives under %s", c_root.c_str());
 }
 
