@@ -1614,8 +1614,17 @@ static void mount_all() {
 
     auto system = mount_hive(machine, u"SYSTEM", cfg + "SYSTEM");
     mount_hive(machine, u"SOFTWARE", cfg + "SOFTWARE");
-    mount_hive(machine, u"SAM", cfg + "SAM");
+    auto sam = mount_hive(machine, u"SAM", cfg + "SAM");
     mount_hive(machine, u"SECURITY", cfg + "SECURITY");
+    // On WP8.1 retail FFUs SAM.hive is an empty template while samsrv initializes the SAM database
+    // under HKLM\SECURITY\SAM. AccountProvSvc!FlushAllRegHives opens HKLM\Sam\Sam directly, so link
+    // HKLM\SAM\SAM -> \REGISTRY\MACHINE\SECURITY\SAM whenever SAM.hive lacks a SAM subkey.
+    reg_load(*sam);
+    if (!reg_child(*sam, u"SAM")) {
+        auto sam_link = make_node(u"SAM", true);
+        sam_link->link = u"\\REGISTRY\\MACHINE\\SECURITY\\SAM";
+        insert_kid(*sam, sam_link);
+    }
     if (access((cfg + "DRIVERS").c_str(), F_OK) == 0) mount_hive(machine, u"DRIVERS", cfg + "DRIVERS");
     // The boot configuration, which the boot loader leaves loaded. bcd.dll finds it by its name and the marks in it.
     ResolvedPath bcd;

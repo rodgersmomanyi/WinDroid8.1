@@ -3593,12 +3593,12 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     }
     if (std::strcmp(name, "NtLoadKey") == 0) {
         NTSTATUS s = call_nt64(name, {widen_oa(arg32(r, sp, 0)), widen_oa(arg32(r, sp, 1))});
-        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(400u, std::memory_order_relaxed);
+        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(1200u, std::memory_order_relaxed);
         return s;
     }
     if (std::strcmp(name, "NtLoadKey2") == 0) {
         NTSTATUS s = call_nt64(name, {widen_oa(arg32(r, sp, 0)), widen_oa(arg32(r, sp, 1)), arg32(r, sp, 2)});
-        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(400u, std::memory_order_relaxed);
+        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(1200u, std::memory_order_relaxed);
         return s;
     }
     if (std::strcmp(name, "NtLoadKeyEx") == 0) {
@@ -3614,7 +3614,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         if (nt_success(s) && h_ptr && h64 && is_writable_mem32(h_ptr, 4)) {
             write_u32(h_ptr, static_cast<u32>(*h64));
         }
-        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(400u, std::memory_order_relaxed);
+        if (nt_success(s) && g_verbose >= 1) g_post_loadkey_trace.store(1200u, std::memory_order_relaxed);
         return s;
     }
     if (std::strcmp(name, "NtUnloadKey") == 0) {
