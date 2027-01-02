@@ -1214,7 +1214,7 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         switch (cls) {
             case 0x00: {  // ProcessBasicInformation32 (24 bytes, or 32 bytes for ExtendedBasic)
                 const u32 pid = static_cast<u32>(process().pid ? process().pid : static_cast<u64>(getpid()) * 8u);
-                u32 pbi[6] = {0, st.peb32, 1, 8, pid, 4};
+                u32 pbi[6] = {st::PENDING, st.peb32, 1, 8, pid, 4};
                 if (len == 32 && is_writable_mem32(buf, 32) && read_u32(buf) >= 32) {
                     std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf + 4)), pbi, sizeof(pbi));
                     write_u32(buf + 28, 0);  // Flags
@@ -2459,9 +2459,29 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             struct Tbi32 { u32 ExitStatus, Teb, Pid, Tid, Affinity; i32 Priority, BasePriority; };
             if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, sizeof(Tbi32));
             if (len < sizeof(Tbi32) || !is_writable_mem32(buf, sizeof(Tbi32))) return st::INFO_LENGTH_MISMATCH;
-            const u32 pid32 = static_cast<u32>(process().pid ? process().pid : static_cast<u64>(getpid()) * 8u);
-            const u32 tid32 = static_cast<u32>(t_self && t_self->tid ? t_self->tid : static_cast<u64>(gettid()) * 8u + 4u);
-            Tbi32 tbi{0, st.teb32, pid32, tid32, 1, 8, 8};
+            const u32 h32 = arg32(r, sp, 0);
+            std::shared_ptr<Thread> th_obj;
+            if (h32 != 0xFFFFFFFEu) {
+                auto o = handles().get(h32);
+                if (!o) return st::INVALID_HANDLE;
+                if (o->type != ObjType::Thread) return st::OBJECT_TYPE_MISMATCH;
+                th_obj = std::static_pointer_cast<Thread>(o);
+            }
+            Thread* th = th_obj ? th_obj.get() : t_self;
+            u32 exit_st = st::PENDING;
+            u32 teb32 = st.teb32;
+            u32 pid32 = static_cast<u32>(process().pid ? process().pid : static_cast<u64>(getpid()) * 8u);
+            u32 tid32 = static_cast<u32>(static_cast<u64>(gettid()) * 8u + 4u);
+            i32 base_prio = 8;
+            {
+                std::lock_guard lk(wait_mutex());
+                exit_st = th ? (th->exited ? th->exit_status : (th->remote ? th->remote->status() : st::PENDING)) : st::PENDING;
+                teb32 = (th && th->teb) ? static_cast<u32>(th->teb) : ((th == t_self || !th) ? st.teb32 : 0u);
+                pid32 = static_cast<u32>((th && th->remote) ? th->remote->pid : (process().pid ? process().pid : static_cast<u64>(getpid()) * 8u));
+                tid32 = static_cast<u32>((th && th->tid) ? th->tid : static_cast<u64>(gettid()) * 8u + 4u);
+                base_prio = th ? (8 + th->priority) : 8;
+            }
+            Tbi32 tbi{exit_st, teb32, pid32, tid32, 1, base_prio, base_prio};
             std::memcpy(reinterpret_cast<void*>(static_cast<uintptr_t>(buf)), &tbi, sizeof(tbi));
             return st::SUCCESS;
         }
@@ -3779,6 +3799,11 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
     }
     if (std::strcmp(name, "NtQueryBootOptions") == 0) {
         return call_nt64(name, {arg32(r, sp, 0), arg32(r, sp, 1)});
+    }
+    if (std::strcmp(name, "NtIsProcessInJob") == 0) {
+        const u32 proc_h = arg32(r, sp, 0);
+        const u32 job_h = arg32(r, sp, 1);
+        return call_nt64(name, {expand_handle(proc_h), job_h ? expand_handle(job_h) : 0});
     }
     if (std::strcmp(name, "NtQueryVolumeInformationFile") == 0) {
         return call_nt64(name, {
