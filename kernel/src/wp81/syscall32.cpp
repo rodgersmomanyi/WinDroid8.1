@@ -581,24 +581,6 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         write_u32(len_ptr, 0);
         return st::SUCCESS;
     }
-    if (std::strcmp(name, "NtTraceControl") == 0) {
-        return call_nt64("NtTraceControl", {
-            arg32(r, sp, 0) | 0x80000000u,
-            arg32(r, sp, 1),
-            arg32(r, sp, 2),
-            arg32(r, sp, 3),
-            arg32(r, sp, 4),
-            arg32(r, sp, 5),
-        });
-    }
-    if (std::strcmp(name, "NtTraceEvent") == 0) {
-        return call_nt64("NtTraceEvent", {
-            arg32(r, sp, 0),
-            arg32(r, sp, 1),
-            arg32(r, sp, 2),
-            arg32(r, sp, 3),
-        });
-    }
     if (std::strcmp(name, "NtApphelpCacheControl") == 0) {
         return st::SUCCESS;
     }
@@ -4113,6 +4095,24 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
             return s;
         }
         return call_nt64(name, {job_h, cls, buf, len, ret_ptr});
+    }
+    if (std::strcmp(name, "NtTraceControl") == 0) {
+        return call_nt64("NtTraceControl", {
+            arg32(r, sp, 0) | 0x80000000u,
+            arg32(r, sp, 1),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+            arg32(r, sp, 4),
+            arg32(r, sp, 5),
+        });
+    }
+    if (std::strcmp(name, "NtTraceEvent") == 0) {
+        return call_nt64("NtTraceEvent", {
+            arg32(r, sp, 0),
+            arg32(r, sp, 1),
+            arg32(r, sp, 2),
+            arg32(r, sp, 3),
+        });
     }
     if (std::strcmp(name, "NtQueryWnfStateData") == 0 ||
         std::strcmp(name, "NtQueryWnfStateNameInformation") == 0 ||
