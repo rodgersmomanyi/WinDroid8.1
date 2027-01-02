@@ -512,7 +512,8 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
                 s.dcomp_chan_ids[h_chan] = chan_id;
                 node = alloc_dcomp_node_locked(s);
                 if (node) {
-                    write_u32(node + 0x00u, 6u);       // OpenChannel
+                    write_u32(node + 0x00u, 5u);       // OpenChannel
+                    write_u32(node + 0x04u, 0x28u);    // Size
                     write_u32(node + 0x08u, 0u);       // pNext
                     write_u32(node + 0x10u, chan_id);  // ChannelId
                     write_u32(node + 0x14u, 0u);       // PartitionId (0 = default CComposition)
@@ -542,7 +543,8 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
                     const u32 chan_id = it->second;
                     s.dcomp_chan_ids.erase(it);
                     if (u32 node = alloc_dcomp_node_locked(s)) {
-                        write_u32(node + 0x00u, 5u);       // CloseChannel
+                        write_u32(node + 0x00u, 6u);       // CloseChannel
+                        write_u32(node + 0x04u, 0x28u);    // Size
                         write_u32(node + 0x10u, chan_id);  // ChannelId
                         s.dcomp_batches.push_back(node);
                     }
@@ -611,7 +613,8 @@ NTSTATUS dispatch_win32k32(u32 ssn, const char* /*name*/, u32* r, u32 sp, Arm32S
                 if (it != s.dcomp_chan_ids.end()) chan_id = it->second;
                 node = alloc_dcomp_node_locked(s);
                 if (node) {
-                    write_u32(node + 0x00u, 7u);       // DwmBatch
+                    write_u32(node + 0x00u, 8u);       // DwmBatch (direct CBatch*)
+                    write_u32(node + 0x04u, 0x28u);    // Size
                     write_u32(node + 0x08u, 0u);       // pNext
                     write_u32(node + 0x10u, chan_id);  // ChannelId
                     write_u32(node + 0x18u, batch);    // pUserBatch (untouched)

@@ -30,6 +30,10 @@
 #include "../thread.hpp"
 #include "../vm.hpp"
 
+namespace pn {
+std::u16string file_device_path(Object*);
+}
+
 namespace pn::wp81 {
 
 namespace {
@@ -1496,15 +1500,33 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         });
     }
     if (std::strcmp(name, "NtDeviceIoControlFile") == 0 || std::strcmp(name, "NtFsControlFile") == 0) {
+        const u32 ioctl = arg32(r, sp, 5);
+        u64 in_buf64 = arg32(r, sp, 6);
+        u32 in_len = arg32(r, sp, 7);
+        if (std::strcmp(name, "NtDeviceIoControlFile") == 0 && ioctl == 0x22E028u &&
+            in_len >= 12u && in_len < 24u && is_valid_mem32(static_cast<u32>(in_buf64), 12u)) {
+            u8* b64 = scratch.alloc<u8>(24);
+            if (!b64) return st::NO_MEMORY;
+            std::memset(b64, 0, 24);
+            const u32 in_buf32 = static_cast<u32>(in_buf64);
+            const u64 h64 = expand_handle(read_u32(in_buf32 + 0));
+            const u32 what = read_u32(in_buf32 + 4);
+            const u64 sd64 = static_cast<u64>(read_u32(in_buf32 + 8));
+            std::memcpy(b64 + 0, &h64, 8);
+            std::memcpy(b64 + 8, &what, 4);
+            std::memcpy(b64 + 16, &sd64, 8);
+            in_buf64 = reinterpret_cast<u64>(b64);
+            in_len = 24u;
+        }
         return call_nt64(name, {
             expand_handle(arg32(r, sp, 0)),
             expand_handle(arg32(r, sp, 1)),
             arg32(r, sp, 2),
             arg32(r, sp, 3),
             narrow_iosb(arg32(r, sp, 4)),
-            arg32(r, sp, 5),
-            arg32(r, sp, 6),
-            arg32(r, sp, 7),
+            ioctl,
+            in_buf64,
+            in_len,
             arg32(r, sp, 8),
             arg32(r, sp, 9),
         });
@@ -1980,7 +2002,10 @@ NTSTATUS handle_known_wp81(const char* name, u32* r, u32 sp, Arm32State& st, boo
         else obj = handles().get(h);
         if (!obj) return st::INVALID_HANDLE;
         if (cls == 1) {  // ObjectNameInformation (UnicodeString32 + UTF-16)
-            const std::u16string& oname = obj->name;
+            std::u16string oname = obj->name;
+            if (obj->type == ObjType::File) {
+                oname = pn::file_device_path(obj.get());
+            }
             const u32 need = static_cast<u32>(sizeof(UnicodeString32) + (oname.empty() ? 0 : (oname.size() + 1) * 2));
             if (ret_ptr && is_writable_mem32(ret_ptr, 4)) write_u32(ret_ptr, need);
             if (len < need || !is_writable_mem32(buf, need)) return st::INFO_LENGTH_MISMATCH;

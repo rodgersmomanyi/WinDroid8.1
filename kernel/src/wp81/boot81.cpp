@@ -476,6 +476,15 @@ void seed_wp81_profiles(const std::string& root_dir) {
         "/Data/Users/Default/AppData/Local",
         "/Data/Users/DefApps/AppData/Local/Microsoft/Windows",
         "/Data/Users/Public",
+        "/Data/Users/System",
+        "/Data/ProgramData",
+        "/Data/DA0",
+        "/Data/SystemData/Temp",
+        "/Users/Default",
+        "/ProgramData",
+        "/EFIESP",
+        "/DPP",
+        "/MMOS",
         "/Data/SharedData/ServiceProfiles/NetworkService",
         "/Data/SharedData/ServiceProfiles/NetworkService/AppData/Local",
         "/Data/SharedData/ServiceProfiles/LocalService",
@@ -1643,6 +1652,14 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
         PN_INFO("[wp81-boot] accounts init finished (db_exists=%d)", have_db ? 1 : 0);
     }
     win32k::display().accounts = win32k::kAccountsReady;
+    {
+        RegistryLock lk;
+        std::shared_ptr<RegNode> ap_params;
+        if (nt_success(reg_open(u"\\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001\\services\\AccountProvSvc\\Parameters", false, ap_params))) {
+            const u32 zero = 0;
+            reg_set_value(*ap_params, u"FailureCount", reg::REG_DWORD, &zero, sizeof(zero));
+        }
+    }
 
     push_line("WP8.1 SESSION BOOT", "LAUNCHING WININIT.EXE");
     int wininit_pid = 0;
