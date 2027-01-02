@@ -195,6 +195,38 @@ std::string with_inherited(const std::string& dacl, const std::string& from_pare
     return out;
 }
 
+static void expand_creator_sids(std::string& acl, const std::string& owner, const std::string& group) {
+    if (acl.size() < 8) return;
+    std::string out(acl.data(), 8);
+    for (size_t at = 8; at + 8 <= acl.size();) {
+        u16 size;
+        std::memcpy(&size, &acl[at + 2], 2);
+        if (size < 8 || at + size > acl.size()) break;
+        const u8 type = static_cast<u8>(acl[at]), flags = static_cast<u8>(acl[at + 1]);
+        const bool is_creator = !(flags & 8) && (type <= 1 || type == 9) && size >= 20 &&
+                                static_cast<u8>(acl[at + 8]) == 1 && static_cast<u8>(acl[at + 9]) == 1 &&
+                                acl[at + 10] == 0 && acl[at + 11] == 0 && acl[at + 12] == 0 &&
+                                acl[at + 13] == 0 && acl[at + 14] == 0 && static_cast<u8>(acl[at + 15]) == 3 &&
+                                static_cast<u8>(acl[at + 16]) < 2 && acl[at + 17] == 0 && acl[at + 18] == 0 &&
+                                acl[at + 19] == 0;
+        const std::string& rep = is_creator ? (acl[at + 16] ? group : owner) : owner;
+        if (is_creator && !rep.empty()) {
+            std::string ace = acl.substr(at, 8);
+            ace += rep;
+            if (size > 20) ace.append(acl, at + 20, size - 20);
+            u16 new_size = static_cast<u16>(ace.size());
+            std::memcpy(&ace[2], &new_size, 2);
+            out += ace;
+        } else {
+            out.append(acl, at, size);
+        }
+        at += size;
+    }
+    u16 total = static_cast<u16>(out.size());
+    std::memcpy(&out[2], &total, 2);
+    acl = std::move(out);
+}
+
 Descriptor assigned(Descriptor d, const Token& maker, const Descriptor& in, bool container, const u32* generic) {
     const auto who = identity_of(maker);
     if (d.owner.empty()) d.owner = bytes_of(who->owner ? who->owner : who->user);
@@ -204,6 +236,7 @@ Descriptor assigned(Descriptor d, const Token& maker, const Descriptor& in, bool
         if (d.dacl.empty()) d.dacl = who->default_dacl;
         if (!d.dacl.empty()) d.control = kDaclPresent;
     }
+    if ((d.control & kDaclPresent) && !d.dacl.empty()) expand_creator_sids(d.dacl, d.owner, d.group);
     map_generic(d.dacl, generic);
     if (d.sacl.empty()) d.sacl = inherited_label(in, container);
     // What has no label counts as medium. Who is below that could not use what they made.

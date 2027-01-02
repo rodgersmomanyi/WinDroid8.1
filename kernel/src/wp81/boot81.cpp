@@ -1477,6 +1477,7 @@ bool spawn_wp81_direct(const std::u16string& nt_img, const std::u16string& cmdli
 [[noreturn]] void boot_wp81_child(const std::string& root_dir, const BootSpec& spec,
                                   const std::vector<std::string>& kernel_args) {
     set_active(true);
+    ::setenv("POCKETNT_SECURITY", "log", 0);
     clear_stop();
     install_crash_handler();
     {
@@ -1729,6 +1730,7 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
                             const std::string& session_socket,
                             const std::vector<std::string>& kernel_args) {
     set_active(true);
+    ::setenv("POCKETNT_SECURITY", "log", 0);
     clear_stop();
     install_crash_handler();
     {
@@ -1914,6 +1916,51 @@ int probe_pe(const std::string& root_dir, const std::string& pe_path, const std:
                 PN_INFO("[wp81-boot] ensured S-1-5-32-545 ActSysAc=0x%08x", mask);
             }
         }
+
+        // Apply WinDroid v0.8.2 full.toml boot profile: trim non-essential auto-start services
+        // and extend 32-bit launch timeouts so services.exe reaches SC_AutoStartComplete cleanly.
+        u32 disabled_cnt = 0;
+        u32 demand_cnt = 0;
+        auto set_svc_start = [&](const char16_t* name, u32 start_val) -> bool {
+            std::shared_ptr<RegNode> svc;
+            const std::u16string path = std::u16string(u"\\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001\\Services\\") + name;
+            if (!nt_success(reg_open(path, false, svc))) return false;
+            u32 cur = 0xFFFFFFFFu;
+            if (const RegValue* v = reg_value(*svc, u"Start"); v && v->data.size() >= 4) {
+                std::memcpy(&cur, v->data.data(), 4);
+            }
+            if (cur == start_val) return false;
+            reg_set_value(*svc, u"Start", reg::REG_DWORD, reinterpret_cast<const u8*>(&start_val), 4);
+            return true;
+        };
+        static const char16_t* const kDisabledServices[] = {
+            u"bthserv", u"RILAdaptation", u"UtkService", u"CellManager", u"WifiNotifierSrvc",
+            u"TrustedInstaller", u"LanmanWorkstation", u"DataCollection", u"QcShutdownSvc",
+            u"InBoxPowerWDSvc", u"nGpSvc", u"NcsdPluginSvc", u"NdtkSvc", u"RemoteAtSrvc",
+            u"powernotif",
+        };
+        static const char16_t* const kDemandServices[] = {
+            u"SamSs", u"AudioEndpointBuilder", u"Audiosrv", u"PhoneAudioSrv", u"Dhcp",
+            u"WLID2MSA", u"ProxySvc", u"CGSvc", u"UnistoreService", u"UserDataService",
+        };
+        for (const char16_t* svc_name : kDisabledServices) {
+            if (set_svc_start(svc_name, 4)) ++disabled_cnt;
+        }
+        for (const char16_t* svc_name : kDemandServices) {
+            if (set_svc_start(svc_name, 3)) ++demand_cnt;
+        }
+        auto set_dword = [](const char16_t* path, const char16_t* value_name, u32 val) {
+            std::shared_ptr<RegNode> node;
+            bool made = false;
+            if (nt_success(reg_create(path, 0, u"", node, made))) {
+                reg_set_value(*node, value_name, reg::REG_DWORD, reinterpret_cast<const u8*>(&val), 4);
+            }
+        };
+        set_dword(u"\\REGISTRY\\MACHINE\\SYSTEM\\WatchdogTimers", u"EmAckTimout", 0x7530);
+        set_dword(u"\\REGISTRY\\MACHINE\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ActivateTimeout", u"", 0x9c40);
+        set_dword(u"\\REGISTRY\\MACHINE\\SYSTEM\\ControlSet001\\Services\\CoreUI\\Navigation\\Timeouts", u"FirstPartyAnimation", 0x7530);
+        set_dword(u"\\REGISTRY\\MACHINE\\SYSTEM\\ResourceManager", u"RebootOnLowCommit", 0x0);
+        PN_INFO("[wp81-boot] WinDroid profile applied: disabled=%u demand=%u + 32-bit timeouts", disabled_cnt, demand_cnt);
     }
 
     push_line("WP8.1 SESSION BOOT", "LAUNCHING WININIT.EXE");
